@@ -2,7 +2,7 @@ name: nox-scribe
 
 services:
   auth-setup:
-    image: nox-scribe:local
+    image: ${NOX_SCRIBE_IMAGE:-nox-scribe:local}
     build: .
     command: ["nox-scribe", "auth-setup"]
     restart: "no"
@@ -17,7 +17,7 @@ services:
       - no-new-privileges:true
 
   api:
-    image: nox-scribe:local
+    image: ${NOX_SCRIBE_IMAGE:-nox-scribe:local}
     restart: unless-stopped
     init: true
     depends_on:
@@ -44,7 +44,7 @@ services:
       - no-new-privileges:true
 
   worker:
-    image: nox-scribe:local
+    image: ${NOX_SCRIBE_IMAGE:-nox-scribe:local}
     command: ["python", "/srv/nox-scribe/scribe_worker.py"]
     restart: unless-stopped
     depends_on:

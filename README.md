@@ -36,13 +36,26 @@ Os ficheiros DOCX incluem texto do corpo e de tabelas e mantêm estilos de pará
 
 ## Desenvolvimento e verificações
 
+A interface usa [Vite+](https://viteplus.dev/) 1.6.0 para build, testes, formatação, lint e verificação de tipos. Instale as dependências uma vez com `npm ci --prefix web` e, na raiz do projeto, use:
+
 ```sh
-GOCACHE=/private/tmp/nox-scribe-go-cache go test ./...
-PYTHONPATH=worker python3 -m unittest discover -s worker -p 'test_*.py'
-cd web && npm ci && npm run build
+npm run format   # formata a interface com Vite+ e o Go com gofmt
+npm run check    # formatação, lint e tipos da interface; formato Go
+npm test         # testes da interface, API, worker e política de release
+npm run prepush  # check, todos os testes e build da interface
 ```
 
+`npm run format` altera os ficheiros; `npm run prepush` apenas verifica. O Vite+ cobre a interface, enquanto os testes Go e Python continuam nos respetivos runtimes. O Docker faz o build da interface com a mesma versão de Vite+ definida no lockfile.
+
 `docker compose config --quiet` valida a configuração do Compose. Para validar o sistema completo, use um nox-auth e um oMLX ativos: entre com uma conta permitida, crie um projeto, importe uma amostra curta, traduza, reveja uma tradução externa e exporte. Teste também uma conta recusada e um colaborador com acesso apenas de leitura.
+
+## CI e release
+
+Cada push de código executa [CI](.github/workflows/ci.yml): `npm run prepush` e build da imagem Docker. A aprovação exige que todos esses passos passem. Um commit criado pelo script de release altera apenas a versão em `package.json`; o CI desse push reconhece-o e salta os trabalhos de validação. Não cancela o CI anterior.
+
+Depois de fazer commit e push do código e de o CI desse push passar, execute `npm run release` na raiz (ou `npm run release -- 0.2.0`). O script exige uma árvore Git limpa, o commit de código já presente em `origin` e uma versão nova. Cria um commit só de versão, uma tag anotada e publica ambos num push atómico. A versão de release vive no `package.json` da raiz; `web/package.json` identifica apenas o pacote interno da interface.
+
+O [workflow Release](.github/workflows/release.yml) só publica quando confirma que o **commit imediatamente anterior** teve um CI de push bem-sucedido com os jobs de validação e aprovação completos. Se esse CI ainda estiver a correr, espera por ele. Não repete testes nem o build de validação: constrói a imagem de publicação multi-arquitetura com a cache do CI, envia-a para `ghcr.io/<owner>/nox-scribe:vX.Y.Z` e cria a GitHub Release. Se não houver aprovação válida, para antes do build e da publicação. Para usar uma imagem publicada, defina `NOX_SCRIBE_IMAGE` no `.env` e execute `docker compose pull && docker compose up -d --no-build`.
 
 ## Atribuição
 

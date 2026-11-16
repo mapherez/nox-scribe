@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Select CI work
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Recognize a version-only release commit
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            mode=full
+          else
+            mode=$(node scripts/release-policy.mjs classify "$GITHUB_SHA")
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "CI mode: $mode"
+
+  validate:
+    name: Source validation
+    needs: plan
+    if: needs.plan.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install interface dependencies
+        run: npm ci --prefix web --no-audit --no-fund
+      - name: Check format, lint, types, tests and build
+        run: npm run prepush
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the application image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: nox-scribe:ci
+          cache-from: type=gha,scope=source
+          cache-to: type=gha,mode=max,scope=source
+      - name: Check bundled executables
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh nox-scribe:ci -c 'test -x /usr/local/bin/nox-scribe && test -f /srv/nox-scribe/web/index.html'
+          docker run --rm --network none --entrypoint python nox-scribe:ci -m py_compile /srv/nox-scribe/scribe_worker.py
+
+  approved:
+    name: CI approved
+    needs: [plan, validate]
+    if: ${{ !cancelled() && needs.plan.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the complete source gate
+        env:
+          VALIDATE: ${{ needs.validate.result }}
+        run: test "$VALIDATE" = success
