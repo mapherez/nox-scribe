@@ -1,0 +1,9 @@
+.env
+web/node_modules/
+web/dist/
+data/
+*.db
+*.db-shm
+*.db-wal
+__pycache__/
+.DS_Store
