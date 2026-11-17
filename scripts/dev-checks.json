@@ -1,0 +1,27 @@
+{
+  "policy": "scripts/release-policy.mjs",
+  "go": true,
+  "vite": [
+    "web"
+  ],
+  "check": [
+    {
+      "command": "npm",
+      "args": [
+        "run",
+        "check"
+      ],
+      "cwd": "web"
+    }
+  ],
+  "format": [
+    {
+      "command": "npm",
+      "args": [
+        "run",
+        "format"
+      ],
+      "cwd": "web"
+    }
+  ]
+}

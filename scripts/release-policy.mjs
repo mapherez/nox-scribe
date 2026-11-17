@@ -5,7 +5,7 @@ const shaPattern = /^[a-f0-9]{40}$/;
 
 export function versionTag(input) {
   const version = input?.startsWith('v') ? input.slice(1) : input;
-  if (typeof version !== 'string' || !semver.test(version) || `v${version}`.length > 128) {
+  if (typeof version !== 'string' || !semver.test(version) || /\s/.test(version) || `v${version}`.length > 128) {
     throw new Error('Versão inválida. Usa X.Y.Z ou X.Y.Z-prerelease, sem metadados +.');
   }
   return `v${version}`;

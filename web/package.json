@@ -8,7 +8,10 @@
     "build": "tsc --noEmit && vp build",
     "check": "vp check --deny-warnings",
     "format": "vp fmt",
-    "test": "vp test run"
+    "test": "vp test run",
+    "postinstall": "node --input-type=module -e \"import { existsSync } from 'node:fs'; if (existsSync('../scripts/install-hooks.mjs')) await import('./../scripts/install-hooks.mjs');\"",
+    "check:code": "vp check",
+    "format:check": "vp fmt --check"
   },
   "dependencies": {
     "react": "19.3.0",

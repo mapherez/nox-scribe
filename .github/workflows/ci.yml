@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: ['**']
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -23,7 +24,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
             mode=full
           else
             mode=$(node scripts/release-policy.mjs classify "$GITHUB_SHA")
