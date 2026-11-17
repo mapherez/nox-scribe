@@ -32,7 +32,9 @@ class WorkerTests(unittest.TestCase):
         CREATE TABLE exports(id TEXT, document_id TEXT, format TEXT, path TEXT, created INTEGER);
         CREATE TABLE changes(document_id TEXT,block_id TEXT,actor TEXT,action TEXT,before_text TEXT,after_text TEXT,created INTEGER);
         """)
-        self.db.execute("INSERT INTO projects VALUES('p','technical','','','','en','pt-PT')")
+        self.db.execute(
+            "INSERT INTO projects VALUES('p','technical','','','','en','pt-PT')"
+        )
         (self.root / "files").mkdir()
 
     def tearDown(self):
@@ -41,37 +43,93 @@ class WorkerTests(unittest.TestCase):
         self.data_patch.stop()
         self.temp.cleanup()
 
-    def add_document(self, mode="translation", source="Hello {name}. 42\n\nSecond paragraph.", target=""):
+    def add_document(
+        self,
+        mode="translation",
+        source="Hello {name}. 42\n\nSecond paragraph.",
+        target="",
+    ):
         source_path = self.root / "files" / "source.txt"
         target_path = self.root / "files" / "target.txt"
         source_path.write_text(source)
         target_path.write_text(target)
-        self.db.execute("INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)", ("d", "p", "Sample", "txt", mode, str(source_path), str(target_path), "[]", "[]", "importing"))
-        self.db.execute("INSERT INTO jobs VALUES('j1','p','d','import','queued',0,0,'','','{}',1,1)")
+        self.db.execute(
+            "INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                "d",
+                "p",
+                "Sample",
+                "txt",
+                mode,
+                str(source_path),
+                str(target_path),
+                "[]",
+                "[]",
+                "importing",
+            ),
+        )
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j1','p','d','import','queued',0,0,'','','{}',1,1)"
+        )
 
     def test_translation_import_inference_and_export(self):
         self.add_document()
         self.assertTrue(worker.run_once(self.db))
-        self.assertEqual(self.db.execute("SELECT status FROM documents").fetchone()[0], "ready")
-        self.db.execute("INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)")
+        self.assertEqual(
+            self.db.execute("SELECT status FROM documents").fetchone()[0], "ready"
+        )
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)"
+        )
 
         def fake_chat(model, system, user):
             original = json.loads(user)["text"]
-            return {"translation": original.replace("Hello", "Olá").replace("Second", "Segundo")}
+            return {
+                "translation": original.replace("Hello", "Olá").replace(
+                    "Second", "Segundo"
+                )
+            }
 
         with patch.object(worker, "chat", side_effect=fake_chat):
             self.assertTrue(worker.run_once(self.db))
-        self.assertEqual(tuple(self.db.execute("SELECT status,progress FROM jobs WHERE id='j2'").fetchone()), ("done", 3))
-        blocks = json.loads(self.db.execute("SELECT blocks FROM documents").fetchone()[0])
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT status,progress FROM jobs WHERE id='j2'"
+                ).fetchone()
+            ),
+            ("done", 3),
+        )
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
         self.assertEqual(blocks[0]["target"], "Olá {name}. 42")
-        self.db.execute("INSERT INTO jobs VALUES('j-review','p','d','review','queued',0,0,'','mock','{}',3,3)")
-        with patch.object(worker, "chat", return_value={"issue": True, "category": "style", "severity": "minor", "explanation": "Improve flow", "proposed": "Olá, {name}. 42"}):
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j-review','p','d','review','queued',0,0,'','mock','{}',3,3)"
+        )
+        with patch.object(
+            worker,
+            "chat",
+            return_value={
+                "issue": True,
+                "category": "style",
+                "severity": "minor",
+                "explanation": "Improve flow",
+                "proposed": "Olá, {name}. 42",
+            },
+        ):
             self.assertTrue(worker.run_once(self.db))
-        reviewed = json.loads(self.db.execute("SELECT blocks FROM documents").fetchone()[0])
+        reviewed = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
         self.assertEqual(reviewed[0]["suggestion"]["proposed"], "Olá, {name}. 42")
-        self.db.execute("INSERT INTO jobs VALUES('j3','p','d','export','queued',0,0,'','','{\"format\":\"txt\"}',3,3)")
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j3','p','d','export','queued',0,0,'','','{\"format\":\"txt\"}',3,3)"
+        )
         self.assertTrue(worker.run_once(self.db))
-        exported = Path(self.db.execute("SELECT path FROM exports").fetchone()[0]).read_text()
+        exported = Path(
+            self.db.execute("SELECT path FROM exports").fetchone()[0]
+        ).read_text()
         self.assertIn("Olá {name}. 42", exported)
         self.assertIn("Segundo paragraph.", exported)
 
@@ -114,11 +172,26 @@ class WorkerTests(unittest.TestCase):
         worker.minimal_docx([{"target": "Olá <b>mundo</b>"}], target)
         self.db.execute(
             "INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
-            ("d", "p", "Review", "docx", "review", str(source), str(target), "[]", "[]", "importing"),
+            (
+                "d",
+                "p",
+                "Review",
+                "docx",
+                "review",
+                str(source),
+                str(target),
+                "[]",
+                "[]",
+                "importing",
+            ),
         )
-        self.db.execute("INSERT INTO jobs VALUES('j1','p','d','import','queued',0,0,'','','{}',1,1)")
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j1','p','d','import','queued',0,0,'','','{}',1,1)"
+        )
         self.assertTrue(worker.run_once(self.db))
-        blocks = json.loads(self.db.execute("SELECT blocks FROM documents").fetchone()[0])
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
         self.assertEqual(blocks[0]["target"], "Olá <b>mundo</b>")
         worker.export_docx(source, blocks, output)
         exported, _ = worker.docx_blocks(output)
@@ -133,11 +206,15 @@ class WorkerTests(unittest.TestCase):
         root = worker.ET.fromstring(files["word/document.xml"])
         body = root.find("w:body", worker.NS)
         table = worker.ET.SubElement(body, worker.W + "tbl")
-        cell = worker.ET.SubElement(worker.ET.SubElement(table, worker.W + "tr"), worker.W + "tc")
+        cell = worker.ET.SubElement(
+            worker.ET.SubElement(table, worker.W + "tr"), worker.W + "tc"
+        )
         paragraph = worker.ET.SubElement(cell, worker.W + "p")
         worker.write_paragraph(paragraph, "Cell text")
         files["word/document.xml"] = worker.ET.tostring(root)
-        files["word/header1.xml"] = f"<w:hdr xmlns:w='{worker.NS['w']}'><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:hdr>".encode()
+        files["word/header1.xml"] = (
+            f"<w:hdr xmlns:w='{worker.NS['w']}'><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:hdr>".encode()
+        )
         with zipfile.ZipFile(source, "w") as archive:
             for name, content in files.items():
                 archive.writestr(name, content)
@@ -155,24 +232,53 @@ class WorkerTests(unittest.TestCase):
         class FakeOpener:
             def open(self, request, timeout):
                 seen["request"] = request
-                return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"translation":"Olá"}'}}]}).encode())
+                return io.BytesIO(
+                    json.dumps(
+                        {"choices": [{"message": {"content": '{"translation":"Olá"}'}}]}
+                    ).encode()
+                )
 
         def fake_build_opener(*handlers):
             seen["handlers"] = handlers
             return FakeOpener()
 
-        with patch.dict("os.environ", {"OMLX_BASE_URL": "http://127.0.0.1:8000/v1", "OMLX_API_KEY": "local-key", "HTTP_PROXY": "http://127.0.0.1:1"}), patch.object(worker.urllib.request, "build_opener", side_effect=fake_build_opener):
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "OMLX_BASE_URL": "http://127.0.0.1:8000/v1",
+                    "OMLX_API_KEY": "local-key",
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                },
+            ),
+            patch.object(
+                worker.urllib.request, "build_opener", side_effect=fake_build_opener
+            ),
+        ):
             result = worker.chat("local-model", "translate", "Hello")
         self.assertEqual(result["translation"], "Olá")
-        self.assertEqual(seen["request"].full_url, "http://127.0.0.1:8000/v1/chat/completions")
-        self.assertEqual(seen["request"].get_header("Authorization"), "Bearer local-key")
+        self.assertEqual(
+            seen["request"].full_url, "http://127.0.0.1:8000/v1/chat/completions"
+        )
+        self.assertEqual(
+            seen["request"].get_header("Authorization"), "Bearer local-key"
+        )
         self.assertEqual(json.loads(seen["request"].data)["model"], "local-model")
         self.assertEqual(seen["handlers"][0].proxies, {})
 
     def test_qa_flags_glossary_placeholder_and_number(self):
-        terms = [{"source": "network", "target": "rede", "alternatives": '["malha"]', "mode": "translate"}]
+        terms = [
+            {
+                "source": "network",
+                "target": "rede",
+                "alternatives": '["malha"]',
+                "mode": "translate",
+            }
+        ]
         issues = worker.qa("network {name} 42", "net {nome} 43", terms)
-        self.assertEqual({issue["type"] for issue in issues}, {"glossary", "placeholder", "number"})
+        self.assertEqual(
+            {issue["type"] for issue in issues}, {"glossary", "placeholder", "number"}
+        )
 
 
 if __name__ == "__main__":

@@ -7,3 +7,6 @@ data/
 *.db-wal
 __pycache__/
 .DS_Store
+
+# Local Node tooling dependencies
+node_modules/

@@ -51,13 +51,24 @@ def text_blocks(path: Path, fmt: str) -> tuple[list[dict], list[str]]:
             if value:
                 meta = {"kind": kind, "path": str(len(blocks))}
                 if kind == "text":
-                    marker = re.match(r"^(\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s))", value)
+                    marker = re.match(
+                        r"^(\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s))", value
+                    )
                     if marker:
                         meta["prefix"] = marker.group(1)
                     if value.endswith("\n"):
                         meta["newline"] = True
-                blocks.append({"id": f"b{len(blocks)}", "source": value, "target": value if kind in {"separator", "code"} else "",
-                               "status": "protected" if kind in {"separator", "code"} else "pending", "meta": meta})
+                blocks.append(
+                    {
+                        "id": f"b{len(blocks)}",
+                        "source": value,
+                        "target": value if kind in {"separator", "code"} else "",
+                        "status": "protected"
+                        if kind in {"separator", "code"}
+                        else "pending",
+                        "meta": meta,
+                    }
+                )
 
         def flush_prose():
             if prose:
@@ -93,9 +104,25 @@ def text_blocks(path: Path, fmt: str) -> tuple[list[dict], list[str]]:
         if not part:
             continue
         if part.isspace():
-            blocks.append({"id": f"b{len(blocks)}", "source": part, "target": part, "status": "protected", "meta": {"kind": "separator", "path": str(idx)}})
+            blocks.append(
+                {
+                    "id": f"b{len(blocks)}",
+                    "source": part,
+                    "target": part,
+                    "status": "protected",
+                    "meta": {"kind": "separator", "path": str(idx)},
+                }
+            )
             continue
-        blocks.append({"id": f"b{len(blocks)}", "source": part, "target": "", "status": "pending", "meta": {"kind": "text", "path": str(idx)}})
+        blocks.append(
+            {
+                "id": f"b{len(blocks)}",
+                "source": part,
+                "target": "",
+                "status": "pending",
+                "meta": {"kind": "text", "path": str(idx)},
+            }
+        )
     return blocks, []
 
 
@@ -126,10 +153,23 @@ def paragraph_content(paragraph: ET.Element) -> tuple[str, str, bool]:
             continue
         if child.tag != W + "r":
             continue
-        if child.find("w:drawing", NS) is not None or child.find("w:pict", NS) is not None:
+        if (
+            child.find("w:drawing", NS) is not None
+            or child.find("w:pict", NS) is not None
+        ):
             has_unsupported = True
             continue
-        value = "".join((node.text or "") if node.tag == W + "t" else "\n" if node.tag == W + "br" else "\t" if node.tag == W + "tab" else "" for node in child.iter() if node.tag in {W + "t", W + "br", W + "tab"})
+        value = "".join(
+            (node.text or "")
+            if node.tag == W + "t"
+            else "\n"
+            if node.tag == W + "br"
+            else "\t"
+            if node.tag == W + "tab"
+            else ""
+            for node in child.iter()
+            if node.tag in {W + "t", W + "br", W + "tab"}
+        )
         if not value:
             continue
         plain.append(value)
@@ -149,7 +189,10 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
     warnings = []
     with zipfile.ZipFile(path) as archive:
         entries = archive.infolist()
-        if len(entries) > 10000 or sum(entry.file_size for entry in entries) > 100 * 1024 * 1024:
+        if (
+            len(entries) > 10000
+            or sum(entry.file_size for entry in entries) > 100 * 1024 * 1024
+        ):
             raise ValueError("O DOCX excede o limite seguro de expansão (100 MiB).")
         root = ET.fromstring(archive.read("word/document.xml"))
         for name in archive.namelist():
@@ -157,19 +200,41 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
                 try:
                     extra = ET.fromstring(archive.read(name))
                     if any((item.text or "").strip() for item in extra.iter(W + "t")):
-                        warnings.append(f"Texto em {name} não será traduzido nem revisto.")
+                        warnings.append(
+                            f"Texto em {name} não será traduzido nem revisto."
+                        )
                 except ET.ParseError:
                     warnings.append(f"Não foi possível inspecionar {name}.")
-        if any((item.text or "").strip() for box in root.iter(W + "txbxContent") for item in box.iter(W + "t")):
+        if any(
+            (item.text or "").strip()
+            for box in root.iter(W + "txbxContent")
+            for item in box.iter(W + "t")
+        ):
             warnings.append("Texto em caixas de texto não será traduzido nem revisto.")
-        if any((item.text or "").strip() for control in root.iter(W + "sdt") for item in control.iter(W + "t")):
-            warnings.append("Texto em controlos de conteúdo não será traduzido nem revisto.")
+        if any(
+            (item.text or "").strip()
+            for control in root.iter(W + "sdt")
+            for item in control.iter(W + "t")
+        ):
+            warnings.append(
+                "Texto em controlos de conteúdo não será traduzido nem revisto."
+            )
     blocks = []
     for path_id, paragraph in paragraphs(root):
         plain, rich, unsupported = paragraph_content(paragraph)
         if unsupported:
-            warnings.append(f"O parágrafo {path_id} contém hiperligação ou imagem; esses elementos ficarão no original.")
-        blocks.append({"id": f"b{len(blocks)}", "source": plain, "target": "", "status": "pending" if plain.strip() else "protected", "meta": {"kind": "docx", "path": path_id, "rich_source": rich}})
+            warnings.append(
+                f"O parágrafo {path_id} contém hiperligação ou imagem; esses elementos ficarão no original."
+            )
+        blocks.append(
+            {
+                "id": f"b{len(blocks)}",
+                "source": plain,
+                "target": "",
+                "status": "pending" if plain.strip() else "protected",
+                "meta": {"kind": "docx", "path": path_id, "rich_source": rich},
+            }
+        )
     return blocks, warnings
 
 
@@ -180,40 +245,75 @@ def load_blocks(path: Path, fmt: str) -> tuple[list[dict], list[str]]:
 
 
 def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
-    document = db.execute("SELECT * FROM documents WHERE id=?", (item["document_id"],)).fetchone()
+    document = db.execute(
+        "SELECT * FROM documents WHERE id=?", (item["document_id"],)
+    ).fetchone()
     source, warnings = load_blocks(Path(document["source_file"]), document["format"])
     if document["mode"] == "review":
-        target, target_warnings = load_blocks(Path(document["target_file"]), document["format"])
+        target, target_warnings = load_blocks(
+            Path(document["target_file"]), document["format"]
+        )
         warnings.extend(target_warnings)
-        if len(source) != len(target) or any(a["meta"]["kind"] != b["meta"]["kind"] or (document["format"] == "docx" and a["meta"]["path"] != b["meta"]["path"]) or (document["format"] == "md" and a["meta"].get("prefix", "") != b["meta"].get("prefix", "")) for a, b in zip(source, target)):
-            raise ValueError("O original e a tradução têm estruturas diferentes. Corrige os parágrafos e tabelas e importa novamente.")
+        if len(source) != len(target) or any(
+            a["meta"]["kind"] != b["meta"]["kind"]
+            or (document["format"] == "docx" and a["meta"]["path"] != b["meta"]["path"])
+            or (
+                document["format"] == "md"
+                and a["meta"].get("prefix", "") != b["meta"].get("prefix", "")
+            )
+            for a, b in zip(source, target)
+        ):
+            raise ValueError(
+                "O original e a tradução têm estruturas diferentes. Corrige os parágrafos e tabelas e importa novamente."
+            )
         for a, b in zip(source, target):
-            a["target"] = b["meta"].get("rich_source", b["source"]) if document["format"] == "docx" else b["source"]
+            a["target"] = (
+                b["meta"].get("rich_source", b["source"])
+                if document["format"] == "docx"
+                else b["source"]
+            )
             a["status"] = "pending" if a["source"].strip() else "protected"
             if document["format"] == "docx":
                 a["meta"]["rich_target"] = b["meta"].get("rich_source", "")
     if not any(b["source"].strip() for b in source):
         raise ValueError("O documento não contém texto processável.")
     status = "needs_confirmation" if warnings else "ready"
-    db.execute("UPDATE documents SET blocks=?,warnings=?,status=? WHERE id=?", (json.dumps(source, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False), status, document["id"]))
+    db.execute(
+        "UPDATE documents SET blocks=?,warnings=?,status=? WHERE id=?",
+        (
+            json.dumps(source, ensure_ascii=False),
+            json.dumps(warnings, ensure_ascii=False),
+            status,
+            document["id"],
+        ),
+    )
 
 
 def relevant_terms(db: sqlite3.Connection, project_id: str) -> list[dict]:
-    rows = db.execute("SELECT source,target,alternatives,mode FROM glossary_terms WHERE glossary_id IN (SELECT glossary_id FROM project_glossaries WHERE project_id=?)", (project_id,))
+    rows = db.execute(
+        "SELECT source,target,alternatives,mode FROM glossary_terms WHERE glossary_id IN (SELECT glossary_id FROM project_glossaries WHERE project_id=?)",
+        (project_id,),
+    )
     return [dict(row) for row in rows]
 
 
-def memory_matches(db: sqlite3.Connection, project_id: str, source: str, src_lang: str, dst_lang: str) -> list[dict]:
-    rows = db.execute("""SELECT e.id,e.source,e.target,e.origin_document,m.name FROM memory_entries e JOIN memories m ON m.id=e.memory_id
+def memory_matches(
+    db: sqlite3.Connection, project_id: str, source: str, src_lang: str, dst_lang: str
+) -> list[dict]:
+    rows = db.execute(
+        """SELECT e.id,e.source,e.target,e.origin_document,m.name FROM memory_entries e JOIN memories m ON m.id=e.memory_id
         WHERE e.memory_id IN (SELECT memory_id FROM project_memories WHERE project_id=?)
           AND e.source_lang=? AND e.target_lang=? AND e.source_hash=? ORDER BY e.created DESC LIMIT 20""",
-        (project_id, src_lang, dst_lang, normalized_hash(source)))
+        (project_id, src_lang, dst_lang, normalized_hash(source)),
+    )
     return [dict(row) for row in rows]
 
 
 NUMBERS = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)")
 URLS = re.compile(r"https?://[^\s<>)]+")
-PLACEHOLDERS = re.compile(r"\{[A-Za-z_][A-Za-z_0-9]*\}|%[sd]|\$\{[A-Za-z_][A-Za-z_0-9]*\}")
+PLACEHOLDERS = re.compile(
+    r"\{[A-Za-z_][A-Za-z_0-9]*\}|%[sd]|\$\{[A-Za-z_][A-Za-z_0-9]*\}"
+)
 
 
 def qa(source: str, target: str, terms: list[dict]) -> list[dict]:
@@ -221,16 +321,37 @@ def qa(source: str, target: str, terms: list[dict]) -> list[dict]:
     if source.strip() and not target.strip():
         warnings.append({"type": "empty", "message": "A tradução está vazia."})
     if not re.search(r"\n\s*\n", source) and re.search(r"\n\s*\n", target):
-        warnings.append({"type":"structure","message":"A tradução introduziu uma divisão de parágrafo."})
-    for label, pattern in (("number", NUMBERS), ("url", URLS), ("placeholder", PLACEHOLDERS)):
+        warnings.append(
+            {
+                "type": "structure",
+                "message": "A tradução introduziu uma divisão de parágrafo.",
+            }
+        )
+    for label, pattern in (
+        ("number", NUMBERS),
+        ("url", URLS),
+        ("placeholder", PLACEHOLDERS),
+    ):
         left, right = pattern.findall(source), pattern.findall(target)
         if sorted(left) != sorted(right):
-            warnings.append({"type": label, "message": f"{label}: original {left}; tradução {right}."})
+            warnings.append(
+                {
+                    "type": label,
+                    "message": f"{label}: original {left}; tradução {right}.",
+                }
+            )
     for term in terms:
         if term["source"].casefold() in source.casefold():
             allowed = [term["target"]] + json.loads(term["alternatives"] or "[]")
-            if not any(value.casefold() in target.casefold() for value in allowed if value):
-                warnings.append({"type": "glossary", "message": f"Verifica o termo «{term['source']}»; esperado: {', '.join(allowed)}."})
+            if not any(
+                value.casefold() in target.casefold() for value in allowed if value
+            ):
+                warnings.append(
+                    {
+                        "type": "glossary",
+                        "message": f"Verifica o termo «{term['source']}»; esperado: {', '.join(allowed)}.",
+                    }
+                )
     return warnings
 
 
@@ -240,26 +361,45 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def local_model_url() -> str:
-    value = os.getenv("OMLX_BASE_URL", "http://host.docker.internal:8000/v1").rstrip("/")
+    value = os.getenv("OMLX_BASE_URL", "http://host.docker.internal:8000/v1").rstrip(
+        "/"
+    )
     parsed = urllib.parse.urlparse(value)
-    if parsed.scheme != "http" or parsed.hostname not in {"host.docker.internal", "localhost", "127.0.0.1"}:
+    if parsed.scheme != "http" or parsed.hostname not in {
+        "host.docker.internal",
+        "localhost",
+        "127.0.0.1",
+    }:
         raise ValueError("OMLX_BASE_URL must point to the local Mac host")
     return value
 
 
 def chat(model: str, system: str, user: str) -> dict:
     endpoint = local_model_url() + "/chat/completions"
-    payload = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.2, "stream": False,
-               "max_tokens": min(8192, max(1024, len(user) * 2)), "response_format": {"type": "json_object"}}
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+        "stream": False,
+        "max_tokens": min(8192, max(1024, len(user) * 2)),
+        "response_format": {"type": "json_object"},
+    }
     headers = {"Content-Type": "application/json"}
     if key := os.getenv("OMLX_API_KEY"):
         headers["Authorization"] = "Bearer " + key
     elif urllib.parse.urlparse(endpoint).hostname == "host.docker.internal":
         raise ValueError("OMLX_API_KEY is required for the Docker-to-host connection")
-    request = urllib.request.Request(endpoint, json.dumps(payload).encode(), headers=headers, method="POST")
+    request = urllib.request.Request(
+        endpoint, json.dumps(payload).encode(), headers=headers, method="POST"
+    )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     try:
-        with opener.open(request, timeout=int(os.getenv("OMLX_TIMEOUT_SECONDS", "600"))) as response:
+        with opener.open(
+            request, timeout=int(os.getenv("OMLX_TIMEOUT_SECONDS", "600"))
+        ) as response:
             body = json.load(response)
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"oMLX returned HTTP {error.code}") from error
@@ -272,53 +412,97 @@ def chat(model: str, system: str, user: str) -> dict:
         raise ValueError("oMLX did not return valid JSON") from error
 
 
-def save_block(db: sqlite3.Connection, document_id: str, block_id: str, original_target: str, patch: dict) -> bool:
+def save_block(
+    db: sqlite3.Connection,
+    document_id: str,
+    block_id: str,
+    original_target: str,
+    patch: dict,
+) -> bool:
     for _ in range(5):
-        raw = db.execute("SELECT blocks FROM documents WHERE id=?", (document_id,)).fetchone()["blocks"]
+        raw = db.execute(
+            "SELECT blocks FROM documents WHERE id=?", (document_id,)
+        ).fetchone()["blocks"]
         blocks = json.loads(raw)
         current = next((item for item in blocks if item["id"] == block_id), None)
-        if current is None or current.get("target", "") != original_target or current.get("status") in {"approved", "edited"}:
+        if (
+            current is None
+            or current.get("target", "") != original_target
+            or current.get("status") in {"approved", "edited"}
+        ):
             return False
         current.update(patch)
         updated = json.dumps(blocks, ensure_ascii=False)
-        result = db.execute("UPDATE documents SET blocks=? WHERE id=? AND blocks=?", (updated, document_id, raw))
+        result = db.execute(
+            "UPDATE documents SET blocks=? WHERE id=? AND blocks=?",
+            (updated, document_id, raw),
+        )
         if result.rowcount:
             return True
     raise RuntimeError("Document changed during processing; retry the task")
 
 
 def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
-    document = db.execute("SELECT * FROM documents WHERE id=?", (item["document_id"],)).fetchone()
-    project = db.execute("SELECT * FROM projects WHERE id=?", (item["project_id"],)).fetchone()
+    document = db.execute(
+        "SELECT * FROM documents WHERE id=?", (item["document_id"],)
+    ).fetchone()
+    project = db.execute(
+        "SELECT * FROM projects WHERE id=?", (item["project_id"],)
+    ).fetchone()
     if document["status"] != "ready":
         raise ValueError("Document is not ready")
     terms = relevant_terms(db, item["project_id"])
     blocks = json.loads(document["blocks"])
-    snapshot = {"project": dict(project), "terms": terms, "blocks": blocks, "model": item["model"]}
-    db.execute("UPDATE jobs SET options=?,total=? WHERE id=?", (json.dumps(snapshot, ensure_ascii=False), len(blocks), item["id"]))
+    snapshot = {
+        "project": dict(project),
+        "terms": terms,
+        "blocks": blocks,
+        "model": item["model"],
+    }
+    db.execute(
+        "UPDATE jobs SET options=?,total=? WHERE id=?",
+        (json.dumps(snapshot, ensure_ascii=False), len(blocks), item["id"]),
+    )
     for index, block in enumerate(blocks):
-        live = db.execute("SELECT status FROM jobs WHERE id=?", (item["id"],)).fetchone()
+        live = db.execute(
+            "SELECT status FROM jobs WHERE id=?", (item["id"],)
+        ).fetchone()
         if live is None or live["status"] == "cancelled":
             return
         source = block["source"]
         target = block.get("target", "")
         if block.get("status") in {"approved", "protected"} or not source.strip():
-            db.execute("UPDATE jobs SET progress=?,updated=? WHERE id=?", (index + 1, int(time.time()), item["id"]))
+            db.execute(
+                "UPDATE jobs SET progress=?,updated=? WHERE id=?",
+                (index + 1, int(time.time()), item["id"]),
+            )
             continue
         context = {
-            "type": project["kind"], "project_context": project["context"], "tone": project["tone"], "audience": project["audience"],
-            "source_language": project["source_lang"], "target_language": project["target_lang"],
+            "type": project["kind"],
+            "project_context": project["context"],
+            "tone": project["tone"],
+            "audience": project["audience"],
+            "source_language": project["source_lang"],
+            "target_language": project["target_lang"],
             "previous": blocks[index - 1]["source"] if index else "",
             "next": blocks[index + 1]["source"] if index + 1 < len(blocks) else "",
-            "terms": [dict(term) for term in terms if term["source"].casefold() in source.casefold()],
+            "terms": [
+                dict(term)
+                for term in terms
+                if term["source"].casefold() in source.casefold()
+            ],
         }
         if item["kind"] == "translate":
             rich = block.get("meta", {}).get("rich_source") or source
             prefix = block.get("meta", {}).get("prefix", "")
             if prefix:
-                rich = rich[len(prefix):]
+                rich = rich[len(prefix) :]
             system = "Translate faithfully. Preserve paragraph boundaries, numbers, URLs, placeholders and any <b>/<i> tags. Return only JSON with a translation string. Never add commentary."
-            result = chat(item["model"], system, json.dumps({"context": context, "text": rich}, ensure_ascii=False))
+            result = chat(
+                item["model"],
+                system,
+                json.dumps({"context": context, "text": rich}, ensure_ascii=False),
+            )
             output = result.get("translation")
             if not isinstance(output, str):
                 raise ValueError("Model response has no translation")
@@ -328,24 +512,80 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 output += "\n"
             original_target = target
             issues = qa(source, output, terms)
-            if "<b>" in rich and "<b>" not in output or "<i>" in rich and "<i>" not in output:
-                issues.append({"type": "formatting", "message": "A ênfase do original pode não ter sido preservada."})
-            patch = {"target": output, "status": "draft", "qa": issues,
-                     "memory": memory_matches(db, item["project_id"], source, project["source_lang"], project["target_lang"])}
+            if (
+                "<b>" in rich
+                and "<b>" not in output
+                or "<i>" in rich
+                and "<i>" not in output
+            ):
+                issues.append(
+                    {
+                        "type": "formatting",
+                        "message": "A ênfase do original pode não ter sido preservada.",
+                    }
+                )
+            patch = {
+                "target": output,
+                "status": "draft",
+                "qa": issues,
+                "memory": memory_matches(
+                    db,
+                    item["project_id"],
+                    source,
+                    project["source_lang"],
+                    project["target_lang"],
+                ),
+            }
         else:
             system = "Review a translation against its source for meaning, omissions, terminology and fluency. Return only JSON: issue (boolean), category, severity, explanation, proposed. If correct, issue=false and proposed is empty. Preserve paragraph boundaries and inline tags."
-            result = chat(item["model"], system, json.dumps({"context": context, "source": source, "translation": target}, ensure_ascii=False))
+            result = chat(
+                item["model"],
+                system,
+                json.dumps(
+                    {"context": context, "source": source, "translation": target},
+                    ensure_ascii=False,
+                ),
+            )
             issue = result.get("issue") is True
-            suggestion = {key: result.get(key, "") for key in ("category", "severity", "explanation", "proposed")} if issue else None
+            suggestion = (
+                {
+                    key: result.get(key, "")
+                    for key in ("category", "severity", "explanation", "proposed")
+                }
+                if issue
+                else None
+            )
             original_target = target
-            patch = {"suggestion": suggestion, "status": "suggested" if issue else "reviewed", "qa": qa(source, target, terms)}
-        if db.execute("SELECT status FROM jobs WHERE id=?", (item["id"],)).fetchone()[0] == "cancelled":
+            patch = {
+                "suggestion": suggestion,
+                "status": "suggested" if issue else "reviewed",
+                "qa": qa(source, target, terms),
+            }
+        if (
+            db.execute("SELECT status FROM jobs WHERE id=?", (item["id"],)).fetchone()[
+                0
+            ]
+            == "cancelled"
+        ):
             return
-        saved=save_block(db, item["document_id"], block["id"], original_target, patch)
-        if saved and item["kind"]=="translate":
-            db.execute("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)",
-                       (item["document_id"],block["id"],"model:"+item["model"],"ai_translate",original_target,patch["target"],int(time.time())))
-        db.execute("UPDATE jobs SET progress=?,updated=? WHERE id=?", (index + 1, int(time.time()), item["id"]))
+        saved = save_block(db, item["document_id"], block["id"], original_target, patch)
+        if saved and item["kind"] == "translate":
+            db.execute(
+                "INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)",
+                (
+                    item["document_id"],
+                    block["id"],
+                    "model:" + item["model"],
+                    "ai_translate",
+                    original_target,
+                    patch["target"],
+                    int(time.time()),
+                ),
+            )
+        db.execute(
+            "UPDATE jobs SET progress=?,updated=? WHERE id=?",
+            (index + 1, int(time.time()), item["id"]),
+        )
 
 
 class RichText(HTMLParser):
@@ -357,13 +597,18 @@ class RichText(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag not in {"b", "i"} or attrs:
             raise ValueError("Unsupported inline formatting tag")
-        if tag == "b": self.bold += 1
-        else: self.italic += 1
+        if tag == "b":
+            self.bold += 1
+        else:
+            self.italic += 1
 
     def handle_endtag(self, tag):
-        if tag == "b": self.bold -= 1
-        elif tag == "i": self.italic -= 1
-        else: raise ValueError("Unsupported inline formatting tag")
+        if tag == "b":
+            self.bold -= 1
+        elif tag == "i":
+            self.italic -= 1
+        else:
+            raise ValueError("Unsupported inline formatting tag")
         if self.bold < 0 or self.italic < 0:
             raise ValueError("Unbalanced inline formatting")
 
@@ -381,21 +626,25 @@ def write_paragraph(paragraph: ET.Element, value: str) -> None:
     else:
         rich.parts.append((value, False, False))
     for child in list(paragraph):
-        if child.tag == W + "r" and any(child.find("w:" + name, NS) is not None for name in ("t", "br", "tab")):
+        if child.tag == W + "r" and any(
+            child.find("w:" + name, NS) is not None for name in ("t", "br", "tab")
+        ):
             paragraph.remove(child)
     insertion = 1 if len(paragraph) and paragraph[0].tag == W + "pPr" else 0
     for text, bold, italic in rich.parts:
         run = ET.Element(W + "r")
         if bold or italic:
             rpr = ET.SubElement(run, W + "rPr")
-            if bold: ET.SubElement(rpr, W + "b")
-            if italic: ET.SubElement(rpr, W + "i")
+            if bold:
+                ET.SubElement(rpr, W + "b")
+            if italic:
+                ET.SubElement(rpr, W + "i")
         for line_index, line in enumerate(text.split("\n")):
             if line_index:
-                ET.SubElement(run,W+"br")
-            for tab_index,part in enumerate(line.split("\t")):
+                ET.SubElement(run, W + "br")
+            for tab_index, part in enumerate(line.split("\t")):
                 if tab_index:
-                    ET.SubElement(run,W+"tab")
+                    ET.SubElement(run, W + "tab")
                 t = ET.SubElement(run, W + "t")
                 t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
                 t.text = part
@@ -415,43 +664,71 @@ def minimal_docx(blocks: list[dict], destination: Path) -> None:
         marker = re.match(r"^\s*(#{1,6})\s+", value)
         if marker:
             ppr = ET.SubElement(p, W + "pPr")
-            ET.SubElement(ppr, W + "pStyle", {W + "val": f"Heading{len(marker.group(1))}"})
-            value = value[marker.end():]
+            ET.SubElement(
+                ppr, W + "pStyle", {W + "val": f"Heading{len(marker.group(1))}"}
+            )
+            value = value[marker.end() :]
         elif re.match(r"^\s*[-*+]\s+", value):
             value = re.sub(r"^\s*[-*+]\s+", "• ", value, count=1)
         write_paragraph(p, value)
-    content_types = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'''
-    relationships = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'''
+    content_types = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"""
+    relationships = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("[Content_Types].xml", content_types)
         archive.writestr("_rels/.rels", relationships)
-        archive.writestr("word/document.xml", ET.tostring(document, encoding="utf-8", xml_declaration=True))
+        archive.writestr(
+            "word/document.xml",
+            ET.tostring(document, encoding="utf-8", xml_declaration=True),
+        )
 
 
 def export_docx(source: Path, blocks: list[dict], destination: Path) -> None:
-    with zipfile.ZipFile(source) as original, zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as output:
+    with (
+        zipfile.ZipFile(source) as original,
+        zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as output,
+    ):
         root = ET.fromstring(original.read("word/document.xml"))
         by_path = {block["meta"]["path"]: block for block in blocks}
         for path, paragraph in paragraphs(root):
             if path in by_path:
                 write_paragraph(paragraph, by_path[path].get("target", ""))
         for entry in original.infolist():
-            content = ET.tostring(root, encoding="utf-8", xml_declaration=True) if entry.filename == "word/document.xml" else original.read(entry.filename)
+            content = (
+                ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                if entry.filename == "word/document.xml"
+                else original.read(entry.filename)
+            )
             output.writestr(entry, content)
 
 
 def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
-    document = db.execute("SELECT * FROM documents WHERE id=?", (item["document_id"],)).fetchone()
+    document = db.execute(
+        "SELECT * FROM documents WHERE id=?", (item["document_id"],)
+    ).fetchone()
     blocks = json.loads(document["blocks"])
-    incomplete = [block for block in blocks if block["source"].strip() and not block.get("target", "").strip()]
+    incomplete = [
+        block
+        for block in blocks
+        if block["source"].strip() and not block.get("target", "").strip()
+    ]
     if incomplete:
-        raise ValueError(f"Há {len(incomplete)} segmentos sem tradução; termina-os antes de exportar.")
+        raise ValueError(
+            f"Há {len(incomplete)} segmentos sem tradução; termina-os antes de exportar."
+        )
     options = json.loads(item["options"])
     fmt = options.get("format")
     destination = DATA_DIR / "files" / f"{uuid.uuid4().hex}.export.{fmt}"
     if fmt == "docx":
         if document["format"] == "docx":
-            export_docx(Path(document["target_file"] if document["mode"] == "review" else document["source_file"]), blocks, destination)
+            export_docx(
+                Path(
+                    document["target_file"]
+                    if document["mode"] == "review"
+                    else document["source_file"]
+                ),
+                blocks,
+                destination,
+            )
         else:
             minimal_docx(blocks, destination)
     elif fmt in {"txt", "md"}:
@@ -473,15 +750,23 @@ def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         destination.write_text(rendered, encoding="utf-8")
     else:
         raise ValueError("Unsupported export format")
-    db.execute("INSERT INTO exports(id,document_id,format,path,created) VALUES(?,?,?,?,?)", (uuid.uuid4().hex, document["id"], fmt, str(destination), int(time.time())))
+    db.execute(
+        "INSERT INTO exports(id,document_id,format,path,created) VALUES(?,?,?,?,?)",
+        (uuid.uuid4().hex, document["id"], fmt, str(destination), int(time.time())),
+    )
 
 
 def claim(db: sqlite3.Connection):
     db.execute("BEGIN IMMEDIATE")
     try:
-        item = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created,id LIMIT 1").fetchone()
+        item = db.execute(
+            "SELECT * FROM jobs WHERE status='queued' ORDER BY created,id LIMIT 1"
+        ).fetchone()
         if item:
-            db.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (int(time.time()), item["id"]))
+            db.execute(
+                "UPDATE jobs SET status='running',updated=? WHERE id=?",
+                (int(time.time()), item["id"]),
+            )
         db.execute("COMMIT")
         return item
     except Exception:
@@ -502,11 +787,20 @@ def run_once(db: sqlite3.Connection) -> bool:
             export_document(db, item)
         else:
             raise ValueError("Unknown job kind")
-        db.execute("UPDATE jobs SET status='done',updated=? WHERE id=? AND status='running'", (int(time.time()), item["id"]))
+        db.execute(
+            "UPDATE jobs SET status='done',updated=? WHERE id=? AND status='running'",
+            (int(time.time()), item["id"]),
+        )
     except Exception as error:
         if item["kind"] == "import":
-            db.execute("UPDATE documents SET status='import_error' WHERE id=?", (item["document_id"],))
-        db.execute("UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'", (str(error)[:1000], int(time.time()), item["id"]))
+            db.execute(
+                "UPDATE documents SET status='import_error' WHERE id=?",
+                (item["document_id"],),
+            )
+        db.execute(
+            "UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'",
+            (str(error)[:1000], int(time.time()), item["id"]),
+        )
     return True
 
 

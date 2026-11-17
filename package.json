@@ -7,11 +7,20 @@
     "release": "node scripts/release.mjs",
     "test:release": "node --test scripts/*.test.mjs",
     "check": "npm run check --prefix web && test -z \"$(gofmt -l cmd internal)\"",
-    "format": "npm run format --prefix web && gofmt -w cmd internal",
+    "format": "node scripts/format-files.mjs",
     "test": "npm run test:release && npm run test --prefix web && go test ./cmd/... ./internal/... && PYTHONPATH=worker python3 -m unittest discover -s worker -p 'test_*.py'",
-    "prepush": "npm run check && npm test && npm run build --prefix web",
+    "prepush": "node scripts/format-files.mjs --check --revision HEAD && npm run check && npm test && npm run build --prefix web",
     "hooks:install": "node scripts/install-hooks.mjs",
     "prepare": "node --input-type=module -e \"import { existsSync } from 'node:fs'; if (existsSync('scripts/install-hooks.mjs')) await import('./scripts/install-hooks.mjs');\"",
-    "precommit": "node scripts/git-hooks.mjs commit"
+    "precommit": "node scripts/git-hooks.mjs commit",
+    "format:check": "node scripts/format-files.mjs --check",
+    "test:format": "node --test scripts/format-files.test.mjs",
+    "precheck": "npm run format:check"
+  },
+  "devDependencies": {
+    "@prettier/plugin-xml": "3.4.2",
+    "prettier": "3.10.1",
+    "prettier-plugin-sh": "0.20.2",
+    "vite-plus": "1.6.0"
   }
 }

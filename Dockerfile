@@ -15,8 +15,8 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/nox-scribe ./cmd/nox-scribe
 
 FROM python:3.13-slim
 RUN groupadd -g 10001 noxsuite && useradd -u 10004 -g 10001 -M -r scribe \
-    && mkdir -p /data/files /run/nox-suite /run/nox-auth-admin /srv/nox-scribe/web \
-    && chown -R 10004:10001 /data /run/nox-suite /run/nox-auth-admin /srv/nox-scribe
+  && mkdir -p /data/files /run/nox-suite /run/nox-auth-admin /srv/nox-scribe/web \
+  && chown -R 10004:10001 /data /run/nox-suite /run/nox-auth-admin /srv/nox-scribe
 COPY --from=api /out/nox-scribe /usr/local/bin/nox-scribe
 COPY --from=web /build/web/dist/ /srv/nox-scribe/web/
 COPY worker/scribe_worker.py /srv/nox-scribe/scribe_worker.py
