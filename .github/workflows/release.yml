@@ -65,18 +65,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Generate image names
+      - name: Generate image name
         id: metadata
         env:
           OWNER: ${{ github.repository_owner }}
-          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
           owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
           image="ghcr.io/$owner/nox-scribe"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "tags=$image:$TAG" >> "$GITHUB_OUTPUT"
       - name: Build and publish the release image
         id: build
         uses: docker/build-push-action@v7
@@ -85,7 +83,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: mode=max
-          tags: ${{ steps.metadata.outputs.tags }}
+          tags: |
+            ${{ steps.metadata.outputs.image }}:${{ github.ref_name }}
+            ${{ steps.metadata.outputs.image }}:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ steps.request.outputs.revision }}
