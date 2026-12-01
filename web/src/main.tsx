@@ -832,6 +832,10 @@ function DocumentView({
   };
   if (!document) return <p>A abrir documento...</p>;
   const active = jobs.find((j) => j.status === "running" || j.status === "queued");
+  const failed = jobs.find(
+    (job, index) =>
+      job.status === "failed" && !jobs.slice(0, index).some((newer) => newer.kind === job.kind),
+  );
   return (
     <>
       <header className="page-head">
@@ -901,14 +905,11 @@ function DocumentView({
           </button>
         </div>
       )}
-      {jobs
-        .filter((j) => j.status === "failed")
-        .slice(0, 1)
-        .map((j) => (
-          <div className="alert error" key={j.id}>
-            Falha em {j.kind}: {j.error}
-          </div>
-        ))}
+      {failed && (
+        <div className="alert error">
+          Falha em {failed.kind}: {failed.error}
+        </div>
+      )}
       {active && (
         <div className="progress">
           <div>
@@ -1006,8 +1007,10 @@ function DocumentView({
                   rows={Math.max(4, Math.min(14, (drafts[b.id] || "").split("\n").length + 3))}
                   value={drafts[b.id] ?? b.target}
                   onChange={(e) => {
-                    dirty.current.add(b.id);
-                    setDrafts({ ...drafts, [b.id]: e.target.value });
+                    const value = e.target.value;
+                    if (value === b.target) dirty.current.delete(b.id);
+                    else dirty.current.add(b.id);
+                    setDrafts({ ...drafts, [b.id]: value });
                   }}
                   disabled={project.role === "reader" || b.status === "protected"}
                 />

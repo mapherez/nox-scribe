@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import html
 from html.parser import HTMLParser
@@ -342,7 +343,9 @@ def qa(source: str, target: str, terms: list[dict]) -> list[dict]:
             )
     for term in terms:
         if term["source"].casefold() in source.casefold():
-            allowed = [term["target"]] + json.loads(term["alternatives"] or "[]")
+            allowed = [term["target"]] + (
+                json.loads(term["alternatives"] or "[]") or []
+            )
             if not any(
                 value.casefold() in target.casefold() for value in allowed if value
             ):
@@ -374,7 +377,25 @@ def local_model_url() -> str:
     return value
 
 
-def chat(model: str, system: str, user: str) -> dict:
+class CompletionLimitError(ValueError):
+    """The input or output did not fit in one completion."""
+
+
+def completion_error(body: object, status: int | None = None) -> Exception:
+    detail = (
+        (body.get("error") or body.get("detail")) if isinstance(body, dict) else None
+    )
+    code = detail.get("code") if isinstance(detail, dict) else None
+    message = detail.get("message") if isinstance(detail, dict) else detail
+    label = f"oMLX HTTP {status}" if status else "oMLX"
+    if not isinstance(message, str) or not message.strip():
+        return RuntimeError(f"{label} devolveu um erro sem descrição.")
+    if code == "context_length_exceeded" or "prompt is too long" in message.lower():
+        return CompletionLimitError(message)
+    return RuntimeError(f"{label}: {message[:800]}")
+
+
+def chat(model: str, system: str, user: str, *, json_output: bool = False) -> str:
     endpoint = local_model_url() + "/chat/completions"
     payload = {
         "model": model,
@@ -384,9 +405,9 @@ def chat(model: str, system: str, user: str) -> dict:
         ],
         "temperature": 0.2,
         "stream": False,
-        "max_tokens": min(8192, max(1024, len(user) * 2)),
-        "response_format": {"type": "json_object"},
     }
+    if json_output:
+        payload["response_format"] = {"type": "json_object"}
     headers = {"Content-Type": "application/json"}
     if key := os.getenv("OMLX_API_KEY"):
         headers["Authorization"] = "Bearer " + key
@@ -402,44 +423,157 @@ def chat(model: str, system: str, user: str) -> dict:
         ) as response:
             body = json.load(response)
     except urllib.error.HTTPError as error:
-        raise RuntimeError(f"oMLX returned HTTP {error.code}") from error
-    content = body["choices"][0]["message"]["content"]
-    if not isinstance(content, str):
-        raise ValueError("oMLX returned no text")
+        with error:
+            try:
+                body = json.loads(error.read(16384))
+            except ValueError:
+                body = {}
+        raise completion_error(body, error.code) from error
+    if isinstance(body, dict) and ("error" in body or "detail" in body):
+        raise completion_error(body)
+    choices = body.get("choices") if isinstance(body, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("A resposta do oMLX não contém uma escolha de chat.")
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    if reason == "length":
+        raise CompletionLimitError("O limite de tokens interrompeu a resposta.")
+    if reason not in (None, "stop"):
+        raise ValueError(f"A resposta do oMLX foi interrompida ({reason}).")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("A resposta do oMLX não contém uma mensagem.")
+    if message.get("refusal"):
+        raise ValueError(f"O pedido foi recusado: {str(message['refusal'])[:600]}")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("O oMLX devolveu uma mensagem sem texto final.")
+    return content
+
+
+def split_passage(text: str, rich_text: bool) -> tuple[str, str, str] | None:
+    """Split near the middle, retaining the separator and any DOCX emphasis."""
+    middle = len(text) / 2
+
+    def rank(match):
+        distance = abs((match.start() + match.end()) / 2 - middle)
+        sentence = text[match.start() - 1] in ".!?。！？"
+        return (not sentence or distance > middle / 2, distance)
+
+    breaks = re.finditer(r"(?<=\S)\s+(?=\S)|(?<=[。！？])(?=\S)", text)
+    boundary = min(breaks, key=rank, default=None)
+    if boundary is None:
+        return None
+    left, right = text[: boundary.start()], text[boundary.end() :]
+    if rich_text:
+        tag_pattern = r"</?[bi]>"
+        if not all(re.sub(tag_pattern, "", side).strip() for side in (left, right)):
+            return None
+        open_tags = []
+        for tag in re.findall(tag_pattern, left):
+            if tag[1] == "/":
+                open_tags.pop()
+            else:
+                open_tags.append(tag[1])
+        left += "".join(f"</{tag}>" for tag in reversed(open_tags))
+        right = "".join(f"<{tag}>" for tag in open_tags) + right
+    return left, boundary.group(), right
+
+
+def translation_content(content: str, source: str) -> str:
+    # Older translation prompts asked for a single-field JSON object. Preserve
+    # a JSON document being translated, including one with that same field.
+    if not content.lstrip().startswith("{"):
+        return content
     try:
-        return json.loads(content)
-    except json.JSONDecodeError as error:
-        raise ValueError("oMLX did not return valid JSON") from error
+        wrapped = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(wrapped, dict) or set(wrapped) != {"translation"}:
+        return content
+    if source.lstrip().startswith("{"):
+        try:
+            json.loads(source)
+        except ValueError:
+            pass
+        else:
+            return content
+    translation = wrapped["translation"]
+    if not isinstance(translation, str) or not translation.strip():
+        raise ValueError("A resposta contém uma tradução vazia ou inválida.")
+    return translation
+
+
+def translate_text(
+    model: str,
+    context: dict,
+    text: str,
+    *,
+    rich_text: bool,
+    cancelled: Callable[[], bool],
+) -> str:
+    if not text.strip():
+        return text
+    system = (
+        f"Translate the text field from {context['source_language']} to "
+        f"{context['target_language']}. Use the context only as reference. "
+        "Return only the translated text, without commentary or a JSON wrapper. "
+        "Preserve paragraph boundaries, numbers, URLs, placeholders and inline <b>/<i> tags."
+    )
+
+    def translate(part, reference):
+        if cancelled():
+            raise InterruptedError("Tarefa cancelada.")
+        prompt = json.dumps({"context": reference, "text": part}, ensure_ascii=False)
+        try:
+            return translation_content(chat(model, system, prompt), part)
+        except CompletionLimitError:
+            if reference.get("previous") or reference.get("next"):
+                return translate(part, {**reference, "previous": "", "next": ""})
+            split = split_passage(part, rich_text)
+            if split is None:
+                raise
+        left, separator, right = split
+        return (
+            translate(left, reference).rstrip()
+            + separator
+            + translate(right, reference).lstrip()
+        )
+
+    return translate(text, context)
 
 
 def save_block(
     db: sqlite3.Connection,
     document_id: str,
-    block_id: str,
-    original_target: str,
+    original: dict,
     patch: dict,
 ) -> bool:
-    for _ in range(5):
-        raw = db.execute(
-            "SELECT blocks FROM documents WHERE id=?", (document_id,)
-        ).fetchone()["blocks"]
-        blocks = json.loads(raw)
-        current = next((item for item in blocks if item["id"] == block_id), None)
+    raw = db.execute(
+        "SELECT blocks FROM documents WHERE id=?", (document_id,)
+    ).fetchone()["blocks"]
+    blocks = json.loads(raw)
+    current = next((item for item in blocks if item["id"] == original["id"]), None)
+    if (
+        current is None
+        or current.get("target", "") != original.get("target", "")
+        or current.get("status") != original.get("status")
+    ):
         if (
-            current is None
-            or current.get("target", "") != original_target
-            or current.get("status") in {"approved", "edited"}
+            current is not None
+            and "target" in patch
+            and not current.get("target", "").strip()
         ):
-            return False
-        current.update(patch)
-        updated = json.dumps(blocks, ensure_ascii=False)
-        result = db.execute(
-            "UPDATE documents SET blocks=? WHERE id=? AND blocks=?",
-            (updated, document_id, raw),
-        )
-        if result.rowcount:
-            return True
-    raise RuntimeError("Document changed during processing; retry the task")
+            raise RuntimeError(
+                "O segmento foi editado durante a tradução e continua vazio. Repete a tarefa."
+            )
+        return False
+    current.update(patch)
+    db.execute(
+        "UPDATE documents SET blocks=? WHERE id=?",
+        (json.dumps(blocks, ensure_ascii=False), document_id),
+    )
+    return True
 
 
 def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
@@ -463,17 +597,28 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         "UPDATE jobs SET options=?,total=? WHERE id=?",
         (json.dumps(snapshot, ensure_ascii=False), len(blocks), item["id"]),
     )
+
+    def cancelled():
+        return (
+            db.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND status='running'", (item["id"],)
+            ).fetchone()
+            is None
+        )
+
+    translating = item["kind"] == "translate"
     for index, block in enumerate(blocks):
-        live = db.execute(
-            "SELECT status FROM jobs WHERE id=?", (item["id"],)
-        ).fetchone()
-        if live is None or live["status"] == "cancelled":
+        if cancelled():
             return
         source = block["source"]
         target = block.get("target", "")
-        if block.get("status") in {"approved", "protected"} or not source.strip():
+        status = block.get("status")
+        keep_target = bool(target.strip()) and (
+            status == "approved" or (translating and status == "edited")
+        )
+        if status == "protected" or keep_target or not source.strip():
             db.execute(
-                "UPDATE jobs SET progress=?,updated=? WHERE id=?",
+                "UPDATE jobs SET progress=?,updated=? WHERE id=? AND status='running'",
                 (index + 1, int(time.time()), item["id"]),
             )
             continue
@@ -484,33 +629,37 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             "audience": project["audience"],
             "source_language": project["source_lang"],
             "target_language": project["target_lang"],
-            "previous": blocks[index - 1]["source"] if index else "",
-            "next": blocks[index + 1]["source"] if index + 1 < len(blocks) else "",
+            "previous": blocks[index - 1]["source"][-1000:] if index else "",
+            "next": blocks[index + 1]["source"][:1000]
+            if index + 1 < len(blocks)
+            else "",
             "terms": [
                 dict(term)
                 for term in terms
                 if term["source"].casefold() in source.casefold()
             ],
         }
-        if item["kind"] == "translate":
+        if translating:
             rich = block.get("meta", {}).get("rich_source") or source
             prefix = block.get("meta", {}).get("prefix", "")
             if prefix:
                 rich = rich[len(prefix) :]
-            system = "Translate faithfully. Preserve paragraph boundaries, numbers, URLs, placeholders and any <b>/<i> tags. Return only JSON with a translation string. Never add commentary."
-            result = chat(
-                item["model"],
-                system,
-                json.dumps({"context": context, "text": rich}, ensure_ascii=False),
-            )
-            output = result.get("translation")
-            if not isinstance(output, str):
-                raise ValueError("Model response has no translation")
+            try:
+                output = translate_text(
+                    item["model"],
+                    context,
+                    rich,
+                    rich_text=document["format"] == "docx",
+                    cancelled=cancelled,
+                )
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ValueError(
+                    f"Segmento {index + 1}/{len(blocks)}: {error}"
+                ) from error
             if prefix:
                 output = prefix + output.lstrip()
             if block.get("meta", {}).get("newline") and not output.endswith("\n"):
                 output += "\n"
-            original_target = target
             issues = qa(source, output, terms)
             if (
                 "<b>" in rich
@@ -538,15 +687,26 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             }
         else:
             system = "Review a translation against its source for meaning, omissions, terminology and fluency. Return only JSON: issue (boolean), category, severity, explanation, proposed. If correct, issue=false and proposed is empty. Preserve paragraph boundaries and inline tags."
-            result = chat(
+            content = chat(
                 item["model"],
                 system,
                 json.dumps(
                     {"context": context, "source": source, "translation": target},
                     ensure_ascii=False,
                 ),
+                json_output=True,
             )
-            issue = result.get("issue") is True
+            result = json.loads(content)
+            if not isinstance(result, dict) or not isinstance(
+                result.get("issue"), bool
+            ):
+                raise ValueError("A revisão não indicou se há uma correção.")
+            issue = result["issue"]
+            if issue and (
+                not isinstance(result.get("proposed"), str)
+                or not result["proposed"].strip()
+            ):
+                raise ValueError("A revisão indicou uma correção sem texto proposto.")
             suggestion = (
                 {
                     key: result.get(key, "")
@@ -555,37 +715,37 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 if issue
                 else None
             )
-            original_target = target
             patch = {
                 "suggestion": suggestion,
-                "status": "suggested" if issue else "reviewed",
+                "status": "edited"
+                if status == "edited"
+                else ("suggested" if issue else "reviewed"),
                 "qa": qa(source, target, terms),
             }
-        if (
-            db.execute("SELECT status FROM jobs WHERE id=?", (item["id"],)).fetchone()[
-                0
-            ]
-            == "cancelled"
-        ):
-            return
-        saved = save_block(db, item["document_id"], block["id"], original_target, patch)
-        if saved and item["kind"] == "translate":
+        # Re-read the block after inference while holding the write transaction.
+        # Its text, history and progress must become visible together.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if cancelled():
+                return
+            saved = save_block(db, item["document_id"], block, patch)
+            if saved and translating:
+                db.execute(
+                    "INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        item["document_id"],
+                        block["id"],
+                        "model:" + item["model"],
+                        "ai_translate",
+                        target,
+                        patch["target"],
+                        int(time.time()),
+                    ),
+                )
             db.execute(
-                "INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)",
-                (
-                    item["document_id"],
-                    block["id"],
-                    "model:" + item["model"],
-                    "ai_translate",
-                    original_target,
-                    patch["target"],
-                    int(time.time()),
-                ),
+                "UPDATE jobs SET progress=?,updated=? WHERE id=?",
+                (index + 1, int(time.time()), item["id"]),
             )
-        db.execute(
-            "UPDATE jobs SET progress=?,updated=? WHERE id=?",
-            (index + 1, int(time.time()), item["id"]),
-        )
 
 
 class RichText(HTMLParser):
@@ -760,7 +920,7 @@ def claim(db: sqlite3.Connection):
     db.execute("BEGIN IMMEDIATE")
     try:
         item = db.execute(
-            "SELECT * FROM jobs WHERE status='queued' ORDER BY created,id LIMIT 1"
+            "SELECT * FROM jobs WHERE status='queued' ORDER BY created,rowid LIMIT 1"
         ).fetchone()
         if item:
             db.execute(

@@ -1,0 +1,7 @@
+services:
+  api:
+    extra_hosts:
+      host.docker.internal: ${OMLX_HOST_IP:?Set the IP the containers use to reach oMLX}
+  worker:
+    extra_hosts:
+      host.docker.internal: ${OMLX_HOST_IP:?Set the IP the containers use to reach oMLX}

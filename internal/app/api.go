@@ -568,6 +568,10 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	before := item.Target
+	if input.Action == "approve" && strings.TrimSpace(item.Source) != "" && strings.TrimSpace(input.Target) == "" {
+		writeError(w, 400, "A tradução está vazia.")
+		return
+	}
 	if input.Action == "accept_suggestion" {
 		suggestion, ok := item.Suggestion.(map[string]any)
 		if !ok {
@@ -746,7 +750,7 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	if !s.requireProject(w, p, projectID, false) {
 		return
 	}
-	rows, err := s.db.Query("SELECT id,document_id,kind,status,progress,total,error,model FROM jobs WHERE document_id=? ORDER BY created DESC LIMIT 30", id)
+	rows, err := s.db.Query("SELECT id,document_id,kind,status,progress,total,error,model FROM jobs WHERE document_id=? ORDER BY created DESC,rowid DESC LIMIT 30", id)
 	if err != nil {
 		dbError(w, err)
 		return

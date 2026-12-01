@@ -10,6 +10,15 @@ from unittest.mock import patch
 import scribe_worker as worker
 
 
+def openai_reply(content, finish_reason="stop", **message_fields):
+    message = {"role": "assistant", "content": content, **message_fields}
+    return io.BytesIO(
+        json.dumps(
+            {"choices": [{"finish_reason": finish_reason, "message": message}]}
+        ).encode()
+    )
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -36,6 +45,22 @@ class WorkerTests(unittest.TestCase):
             "INSERT INTO projects VALUES('p','technical','','','','en','pt-PT')"
         )
         (self.root / "files").mkdir()
+        self.enterContext(
+            patch.dict(
+                "os.environ",
+                {
+                    "OMLX_BASE_URL": "http://127.0.0.1:8000/v1",
+                    "OMLX_API_KEY": "test-key",
+                },
+            )
+        )
+        self.http = self.enterContext(
+            patch.object(
+                worker.urllib.request.OpenerDirector,
+                "open",
+                side_effect=AssertionError("Unexpected HTTP request"),
+            )
+        )
 
     def tearDown(self):
         self.db.close()
@@ -72,6 +97,13 @@ class WorkerTests(unittest.TestCase):
             "INSERT INTO jobs VALUES('j1','p','d','import','queued',0,0,'','','{}',1,1)"
         )
 
+    def queue_translation(self, source):
+        self.add_document(source=source)
+        worker.run_once(self.db)
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)"
+        )
+
     def test_translation_import_inference_and_export(self):
         self.add_document()
         self.assertTrue(worker.run_once(self.db))
@@ -82,24 +114,27 @@ class WorkerTests(unittest.TestCase):
             "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)"
         )
 
-        def fake_chat(model, system, user):
-            original = json.loads(user)["text"]
-            return {
-                "translation": original.replace("Hello", "Olá").replace(
-                    "Second", "Segundo"
-                )
-            }
+        requests = []
+        translations = {
+            "Hello {name}. 42": "Olá {name}. 42",
+            "Second paragraph.": "Segundo parágrafo.",
+        }
 
-        with patch.object(worker, "chat", side_effect=fake_chat):
-            self.assertTrue(worker.run_once(self.db))
-        self.assertEqual(
-            tuple(
-                self.db.execute(
-                    "SELECT status,progress FROM jobs WHERE id='j2'"
-                ).fetchone()
-            ),
-            ("done", 3),
-        )
+        def completion(request, timeout):
+            payload = json.loads(request.data)
+            requests.append(payload)
+            original = json.loads(payload["messages"][-1]["content"])["text"]
+            return openai_reply(translations[original], reasoning_content="private")
+
+        self.http.side_effect = completion
+        self.assertTrue(worker.run_once(self.db))
+        job = self.db.execute(
+            "SELECT status,progress,error FROM jobs WHERE id='j2'"
+        ).fetchone()
+        self.assertEqual((job["status"], job["progress"]), ("done", 3), job["error"])
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("response_format", requests[0])
+        self.assertIn("pt-PT", requests[0]["messages"][0]["content"])
         blocks = json.loads(
             self.db.execute("SELECT blocks FROM documents").fetchone()[0]
         )
@@ -107,18 +142,25 @@ class WorkerTests(unittest.TestCase):
         self.db.execute(
             "INSERT INTO jobs VALUES('j-review','p','d','review','queued',0,0,'','mock','{}',3,3)"
         )
-        with patch.object(
-            worker,
-            "chat",
-            return_value={
-                "issue": True,
-                "category": "style",
-                "severity": "minor",
-                "explanation": "Improve flow",
-                "proposed": "Olá, {name}. 42",
-            },
-        ):
-            self.assertTrue(worker.run_once(self.db))
+
+        def review(request, timeout):
+            self.assertEqual(
+                json.loads(request.data)["response_format"], {"type": "json_object"}
+            )
+            return openai_reply(
+                json.dumps(
+                    {
+                        "issue": True,
+                        "category": "style",
+                        "severity": "minor",
+                        "explanation": "Improve flow",
+                        "proposed": "Olá, {name}. 42",
+                    }
+                )
+            )
+
+        self.http.side_effect = review
+        self.assertTrue(worker.run_once(self.db))
         reviewed = json.loads(
             self.db.execute("SELECT blocks FROM documents").fetchone()[0]
         )
@@ -130,8 +172,7 @@ class WorkerTests(unittest.TestCase):
         exported = Path(
             self.db.execute("SELECT path FROM exports").fetchone()[0]
         ).read_text()
-        self.assertIn("Olá {name}. 42", exported)
-        self.assertIn("Segundo paragraph.", exported)
+        self.assertEqual(exported, "Olá {name}. 42\n\nSegundo parágrafo.")
 
     def test_review_rejects_mismatched_structure(self):
         self.add_document(mode="review", target="Um único parágrafo.")
@@ -139,6 +180,151 @@ class WorkerTests(unittest.TestCase):
         job = self.db.execute("SELECT status,error FROM jobs").fetchone()
         self.assertEqual(job[0], "failed")
         self.assertIn("estruturas diferentes", job[1])
+
+    def test_limit_retries_preserve_emphasis_and_never_save_partial_output(self):
+        attempts = []
+
+        def completion(request, timeout):
+            payload = json.loads(request.data)
+            part = json.loads(payload["messages"][-1]["content"])["text"]
+            attempts.append(part)
+            if len(attempts) == 1:
+                details = {
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": "Input too large",
+                    }
+                }
+                raise worker.urllib.error.HTTPError(
+                    request.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(json.dumps(details).encode()),
+                )
+            if len(attempts) == 2:
+                return openai_reply("incompleto", finish_reason="length")
+            return openai_reply(
+                {"<b>One.</b>": "<b>Um.</b>", "<b>Two.</b>": "<b>Dois.</b>"}[part]
+            )
+
+        self.http.side_effect = completion
+        translated = worker.translate_text(
+            "mock",
+            {"source_language": "en", "target_language": "pt", "previous": "prior"},
+            "<b>One. Two.</b>",
+            rich_text=True,
+            cancelled=lambda: False,
+        )
+        self.assertEqual(translated, "<b>Um.</b> <b>Dois.</b>")
+        self.assertEqual(
+            attempts,
+            ["<b>One. Two.</b>", "<b>One. Two.</b>", "<b>One.</b>", "<b>Two.</b>"],
+        )
+
+    def test_error_response_keeps_completed_segments_and_reports_which_one_failed(self):
+        self.queue_translation("First.\n\nSecond.")
+        self.http.side_effect = [
+            openai_reply("Primeiro."),
+            io.BytesIO(b'{"error":{"message":"Request aborted"}}'),
+        ]
+        worker.run_once(self.db)
+        job = self.db.execute("SELECT status,error FROM jobs WHERE id='j2'").fetchone()
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("Segmento 3/3", job["error"])
+        self.assertIn("Request aborted", job["error"])
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual([b["target"] for b in blocks], ["Primeiro.", "\n\n", ""])
+
+    def test_empty_legacy_edits_are_translated_and_manual_text_is_preserved(self):
+        self.queue_translation("First.\n\nSecond.")
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        blocks[0].update(status="approved", target="")
+        blocks[2].update(status="edited", target="Escrito à mão.")
+        self.db.execute("UPDATE documents SET blocks=?", (json.dumps(blocks),))
+        self.http.side_effect = [openai_reply("Primeiro.")]
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 1)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(
+            [b["target"] for b in blocks], ["Primeiro.", "\n\n", "Escrito à mão."]
+        )
+        self.assertEqual(blocks[2]["status"], "edited")
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock','{}',3,3)"
+        )
+        self.http.side_effect = [
+            openai_reply('{"issue":false}'),
+            openai_reply('{"issue":true,"proposed":"Segunda frase."}'),
+        ]
+        worker.run_once(self.db)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(blocks[2]["suggestion"]["proposed"], "Segunda frase.")
+        self.assertEqual(blocks[2]["target"], "Escrito à mão.")
+
+    def test_failed_history_write_rolls_back_the_translated_block_and_progress(self):
+        self.queue_translation("Hello")
+        self.db.execute(
+            "CREATE TRIGGER reject_change BEFORE INSERT ON changes BEGIN SELECT RAISE(ABORT, 'storage error'); END"
+        )
+        self.http.side_effect = [openai_reply("Olá")]
+        worker.run_once(self.db)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(blocks[0]["target"], "")
+        job = self.db.execute(
+            "SELECT status,progress FROM jobs WHERE id='j2'"
+        ).fetchone()
+        self.assertEqual(tuple(job), ("failed", 0))
+
+    def test_inflight_translation_keeps_a_concurrent_manual_edit(self):
+        self.queue_translation("Hello")
+
+        def edit_then_reply(request, timeout):
+            blocks = json.loads(
+                self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+            )
+            blocks[0].update(status="edited", target="Texto manual.")
+            self.db.execute("UPDATE documents SET blocks=?", (json.dumps(blocks),))
+            return openai_reply("Olá")
+
+        self.http.side_effect = edit_then_reply
+        worker.run_once(self.db)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(blocks[0]["target"], "Texto manual.")
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM changes").fetchone()[0], 0
+        )
+
+    def test_legacy_translation_wrapper_is_distinct_from_a_json_source_document(self):
+        reply = '{"translation":"Olá"}'
+        self.assertEqual(worker.translation_content(reply, "Hello"), "Olá")
+        self.assertEqual(
+            worker.translation_content(reply, '{"translation":"Hello"}'), reply
+        )
+        with self.assertRaises(ValueError):
+            worker.translation_content('{"translation":"  "}', "Hello")
+
+    def test_reasoning_or_refusal_alone_cannot_complete_a_translation(self):
+        for reply in (
+            openai_reply(None, reasoning_content="analysis"),
+            openai_reply(" ", refusal="refused"),
+        ):
+            with self.subTest(reply=reply):
+                self.http.side_effect = [reply]
+                with self.assertRaises(ValueError):
+                    worker.chat("mock", "Translate", "Hello")
 
     def test_markdown_code_is_protected_across_blank_lines(self):
         path = self.root / "sample.md"
@@ -232,11 +418,7 @@ class WorkerTests(unittest.TestCase):
         class FakeOpener:
             def open(self, request, timeout):
                 seen["request"] = request
-                return io.BytesIO(
-                    json.dumps(
-                        {"choices": [{"message": {"content": '{"translation":"Olá"}'}}]}
-                    ).encode()
-                )
+                return openai_reply("Olá")
 
         def fake_build_opener(*handlers):
             seen["handlers"] = handlers
@@ -256,7 +438,7 @@ class WorkerTests(unittest.TestCase):
             ),
         ):
             result = worker.chat("local-model", "translate", "Hello")
-        self.assertEqual(result["translation"], "Olá")
+        self.assertEqual(result, "Olá")
         self.assertEqual(
             seen["request"].full_url, "http://127.0.0.1:8000/v1/chat/completions"
         )
