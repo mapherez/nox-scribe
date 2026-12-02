@@ -13,10 +13,19 @@ export async function request<T>(path: string, method = "GET", body?: unknown): 
   return await decodeResponse<T>(response);
 }
 
+export class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 async function decodeResponse<T>(response: Response): Promise<T> {
   if (response.status === 204) return undefined as T;
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Pedido falhou (${response.status})`);
+  if (!response.ok)
+    throw new HttpError(response.status, data.error || `Pedido falhou (${response.status})`);
   return data as T;
 }
 

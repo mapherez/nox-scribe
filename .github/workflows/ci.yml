@@ -64,6 +64,8 @@ jobs:
         run: npm ci --prefix web --no-audit --no-fund
       - name: Check format, lint, types, tests and build
         run: npm run prepush
+      - name: Test navigation and collaborator screens in Chrome
+        run: npm run test:browser --prefix web
       - uses: docker/setup-buildx-action@v4
       - name: Build the application image
         uses: docker/build-push-action@v7

@@ -7,11 +7,12 @@ type Entry = Term & { source_lang?: string; target_lang?: string };
 export function Resources({
   setError,
   projects,
+  kind,
 }: {
   setError: (s: string) => void;
   projects: Project[];
+  kind: "glossaries" | "memories";
 }) {
-  const [kind, setKind] = useState<"glossaries" | "memories">("glossaries");
   const [catalog, setCatalog] = useState<Named[]>([]);
   const [id, setId] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -75,13 +76,6 @@ export function Resources({
       alive = false;
     };
   }, [id, kind, glossary, serverQuery, revision]);
-  function switchKind(k: typeof kind) {
-    if (k === kind) return;
-    setKind(k);
-    setId("");
-    setCatalog([]);
-    setQuery("");
-  }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
@@ -143,26 +137,12 @@ export function Resources({
   return (
     <>
       <header className="page-head">
-        <h1>Recursos linguísticos</h1>
+        <h1>{glossary ? "Glossários" : "Memórias de tradução"}</h1>
         <button className="button" onClick={() => open("collection")}>
           <Icon name="plus" />
           {glossary ? "Novo glossário" : "Nova memória"}
         </button>
       </header>
-      <nav className="tabs" aria-label="Tipo de recurso">
-        <button
-          aria-current={glossary ? "page" : undefined}
-          onClick={() => switchKind("glossaries")}
-        >
-          Glossários
-        </button>
-        <button
-          aria-current={!glossary ? "page" : undefined}
-          onClick={() => switchKind("memories")}
-        >
-          Memórias de tradução
-        </button>
-      </nav>
       {!!catalog.length && (
         <div className="collection-bar">
           <label>

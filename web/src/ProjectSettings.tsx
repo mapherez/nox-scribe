@@ -17,9 +17,6 @@ export function ProjectSettings({
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState(project);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
-  const [members, setMembers] = useState<{ email: string; role: string }[]>([]);
-  const [memberEmail, setMemberEmail] = useState("");
-  const [memberRole, setMemberRole] = useState("editor");
   const [glossaries, setGlossaries] = useState<Named[]>([]);
   const [memories, setMemories] = useState<Named[]>([]);
   const [attached, setAttached] = useState<{ glossaries: string[]; memories: string[] }>({
@@ -39,11 +36,6 @@ export function ProjectSettings({
       if (live) setError(err.message);
     };
     if (section === "settings") {
-      request<typeof members>("/api/projects/" + project.id + "/members")
-        .then((list) => {
-          if (live) setMembers(list);
-        })
-        .catch(onError);
       if (user.Owner)
         request<string[]>("/api/models")
           .then((list) => {
@@ -97,20 +89,6 @@ export function ProjectSettings({
       await request(`/api/projects/${project.id}`, "PATCH", form);
       await refreshProjects();
       setNotice("Perfil guardado.");
-    } catch (err) {
-      setError((err as Error).message);
-    }
-  };
-  const addMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await request(
-        `/api/projects/${project.id}/members/${encodeURIComponent(memberEmail)}`,
-        "PUT",
-        { role: memberRole },
-      );
-      setMemberEmail("");
-      refresh();
     } catch (err) {
       setError((err as Error).message);
     }
@@ -200,8 +178,7 @@ export function ProjectSettings({
           )}
         </section>
       ) : (
-        <div className="settings-grid">
-          {" "}
+        <div className="profile-form">
           <section className="panel">
             <h2>Perfil de tradução</h2>
             <form className="stack" onSubmit={saveProfile}>
@@ -286,56 +263,6 @@ export function ProjectSettings({
               </label>
               {user.Owner && <button className="button">Guardar perfil</button>}
             </form>
-          </section>
-          <section className="panel">
-            {" "}
-            <h3>Colaboradores</h3>
-            {members.map((m) => (
-              <div className="member" key={m.email}>
-                <span>
-                  {m.email} · {m.role === "reader" ? "Leitor" : "Editor"}
-                </span>
-                {user.Owner && (
-                  <button
-                    onClick={async () => {
-                      try {
-                        await request(
-                          `/api/projects/${project.id}/members/${encodeURIComponent(m.email)}`,
-                          "DELETE",
-                        );
-                        refresh();
-                      } catch (err) {
-                        setError((err as Error).message);
-                      }
-                    }}
-                  >
-                    Remover
-                  </button>
-                )}
-              </div>
-            ))}
-            {user.Owner && (
-              <form className="stack" onSubmit={addMember}>
-                <input
-                  aria-label="Email do colaborador"
-                  type="email"
-                  required
-                  placeholder="email@exemplo.com"
-                  value={memberEmail}
-                  onChange={(e) => setMemberEmail(e.target.value)}
-                />
-                <select
-                  aria-label="Permissão do colaborador"
-                  value={memberRole}
-                  onChange={(e) => setMemberRole(e.target.value)}
-                >
-                  <option value="editor">Editor</option>
-                  <option value="reader">Leitor</option>
-                </select>
-                <button className="button">Atribuir projeto</button>
-                <p className="muted">A conta tem primeiro de ser autorizada no nox-auth.</p>
-              </form>
-            )}
           </section>
         </div>
       )}

@@ -11,7 +11,8 @@
     "test": "vp test run",
     "postinstall": "node --input-type=module -e \"import { existsSync } from 'node:fs'; if (existsSync('../scripts/install-hooks.mjs')) await import('./../scripts/install-hooks.mjs');\"",
     "check:code": "vp check",
-    "format:check": "vp fmt --check"
+    "format:check": "vp fmt --check",
+    "test:browser": "node --test tests/navigation.browser.mjs"
   },
   "dependencies": {
     "react": "19.3.0",
@@ -20,6 +21,7 @@
   "devDependencies": {
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "playwright-core": "^1.65.2",
     "typescript": "^6.0.0",
     "vite": "npm:@voidzero-dev/vite-plus-core@1.6.0",
     "vite-plus": "1.6.0"

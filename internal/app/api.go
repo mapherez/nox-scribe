@@ -122,7 +122,12 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	m.HandleFunc("GET /auth/nox/start", s.loginStart)
 	m.HandleFunc("GET /auth/nox/callback", s.loginCallback)
-	m.HandleFunc("GET /api/me", s.protected(func(w http.ResponseWriter, r *http.Request, p principal) { writeJSON(w, 200, p) }))
+	m.HandleFunc("GET /api/me", s.protected(s.me))
+	m.HandleFunc("GET /api/collaborators", s.protected(s.listCollaborators))
+	m.HandleFunc("POST /api/collaborators", s.protected(s.addCollaborator))
+	m.HandleFunc("DELETE /api/collaborators/{email}", s.protected(s.removeCollaborator))
+	m.HandleFunc("GET /api/settings", s.protected(s.getWorkspaceSettings))
+	m.HandleFunc("PATCH /api/settings", s.protected(s.setWorkspaceSettings))
 	m.HandleFunc("GET /api/models", s.protected(s.listModels))
 	m.HandleFunc("POST /api/logout", s.protected(s.logout))
 	m.HandleFunc("GET /api/projects", s.protected(s.listProjects))
@@ -314,8 +319,8 @@ func (s *server) setMember(w http.ResponseWriter, r *http.Request, p principal) 
 	if !s.requireProject(w, p, id, true) {
 		return
 	}
-	email := strings.ToLower(strings.TrimSpace(r.PathValue("email")))
-	if !strings.Contains(email, "@") || email == s.ownerEmail {
+	email, valid := collaboratorEmail(r.PathValue("email"))
+	if !valid || email == s.ownerEmail {
 		writeError(w, 400, "invalid collaborator email")
 		return
 	}
@@ -326,7 +331,19 @@ func (s *server) setMember(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "role must be editor or reader")
 		return
 	}
-	_, err := s.db.Exec("INSERT INTO members(project_id,email,role) VALUES(?,?,?) ON CONFLICT(project_id,email) DO UPDATE SET role=excluded.role", id, email, input.Role)
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("INSERT INTO collaborators(email) VALUES(?) ON CONFLICT(email) DO NOTHING", email); err == nil {
+		_, err = tx.Exec(`INSERT INTO members(project_id,email,subject,role) SELECT ?,email,subject,? FROM collaborators WHERE email=?
+			ON CONFLICT(project_id,email) DO UPDATE SET role=excluded.role`, id, input.Role, email)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
 	if err != nil {
 		dbError(w, err)
 		return
@@ -342,7 +359,10 @@ func (s *server) removeMember(w http.ResponseWriter, r *http.Request, p principa
 	if !s.requireProject(w, p, id, true) {
 		return
 	}
-	s.db.Exec("DELETE FROM members WHERE project_id=? AND email=?", id, strings.ToLower(r.PathValue("email")))
+	if _, err := s.db.Exec("DELETE FROM members WHERE project_id=? AND email=?", id, strings.ToLower(r.PathValue("email"))); err != nil {
+		dbError(w, err)
+		return
+	}
 	w.WriteHeader(204)
 }
 
@@ -488,12 +508,10 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 	start := r.FormValue("start") == "true"
 	var model string
 	if start {
-		if err = s.db.QueryRow("SELECT model FROM projects WHERE id=?", projectID).Scan(&model); err != nil {
+		model, err = s.jobModel(projectID)
+		if err != nil {
 			dbError(w, err)
 			return
-		}
-		if model == "" {
-			model = os.Getenv("OMLX_DEFAULT_MODEL")
 		}
 		if model == "" {
 			writeError(w, 400, "Escolhe um modelo nas definições do projeto ou usa «Só importar».")
@@ -828,7 +846,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "invalid job kind")
 		return
 	}
-	var mode, status, projectModel string
+	var mode, status string
 	if err = s.db.QueryRow("SELECT mode,status FROM documents WHERE id=?", id).Scan(&mode, &status); err != nil {
 		dbError(w, err)
 		return
@@ -861,12 +879,12 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "invalid export format")
 		return
 	}
-	if input.Model == "" {
-		_ = s.db.QueryRow("SELECT model FROM projects WHERE id=?", projectID).Scan(&projectModel)
-		input.Model = projectModel
-	}
 	if input.Kind != "export" && input.Model == "" {
-		input.Model = os.Getenv("OMLX_DEFAULT_MODEL")
+		input.Model, err = s.jobModel(projectID)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
 	}
 	if input.Kind != "export" && input.Model == "" {
 		writeError(w, 400, "Escolhe um modelo nas opções da tarefa ou nas definições do projeto.")

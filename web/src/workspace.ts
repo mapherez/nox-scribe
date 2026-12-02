@@ -75,6 +75,15 @@ export type Change = {
   created: number;
 };
 export type Navigate = (project?: string, doc?: string, page?: string) => void;
+export function routeHref(project?: string, doc?: string, page?: string) {
+  const params = new URLSearchParams();
+  if (project) params.set("project", project);
+  if (doc) params.set("document", doc);
+  if (page) params.set("page", page);
+  return params.size ? "/?" + params.toString() : "/";
+}
+export const readingSizeKey = (subject: string) =>
+  "scribe:reading-size:" + encodeURIComponent(subject);
 export const emptyProgress: Progress = { total: 0, translated: 0, approved: 0, suggestions: 0 };
 export const profileKinds: Record<string, string> = {
   general: "Geral",

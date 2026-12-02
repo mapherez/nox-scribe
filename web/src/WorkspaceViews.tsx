@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { request } from "./api";
 import { ProjectSettings } from "./ProjectSettings";
-import { Icon, Meter, Modal, Search } from "./ui";
+import { Icon, Meter, Modal, RouteLink, Search } from "./ui";
 import {
   docState,
   emptyProgress,
@@ -141,7 +141,15 @@ export function Home({
             </div>
             <button
               className="button primary"
-              onClick={() => navigate(resume.project_id, resume.id)}
+              onClick={() =>
+                navigate(
+                  resume.project_id,
+                  resume.id,
+                  resume.mode === "review" || resume.progress?.suggestions
+                    ? "reviews"
+                    : "translations",
+                )
+              }
             >
               Retomar{" "}
               {resume.mode === "review" || resume.progress?.suggestions ? "revisão" : "tradução"}
@@ -216,8 +224,8 @@ export function ProjectView({
     return <ImportDocument project={project} navigate={navigate} setError={setError} />;
   const tabs = [
     ["", "Documentos"],
-    ["project-resources", "Recursos do projeto"],
-    ["settings", "Definições e acessos"],
+    ["project-resources", "Recursos associados"],
+    ["settings", "Perfil de tradução"],
   ];
   return (
     <>
@@ -243,13 +251,15 @@ export function ProjectView({
       </header>
       <nav className="tabs" aria-label="Áreas do projeto">
         {tabs.map(([id, n]) => (
-          <button
+          <RouteLink
             key={id}
-            aria-current={(page || "") === id ? "page" : undefined}
-            onClick={() => navigate(project.id, undefined, id || undefined)}
+            navigate={navigate}
+            project={project.id}
+            page={id || undefined}
+            current={(page || "") === id}
           >
             {n}
-          </button>
+          </RouteLink>
         ))}
       </nav>
       {page === "settings" || page === "project-resources" ? (
@@ -272,43 +282,9 @@ export function ProjectView({
               <span>Estado</span>
               <span>Progresso</span>
             </div>
-            {list.map((d) => {
-              const p = d.progress || emptyProgress;
-              const review = d.mode === "review" || p.translated === p.total || !!p.suggestions;
-              const value = review ? p.approved : p.translated;
-              return (
-                <button key={d.id} className="doc-row" onClick={() => navigate(project.id, d.id)}>
-                  <span className="doc-title">
-                    <Icon name="file" />
-                    <span>
-                      <strong>{d.name}</strong>
-                      <small>{formatName(d.format)}</small>
-                    </span>
-                  </span>
-                  <span className="state">
-                    <Icon
-                      name={
-                        p.total > 0 && p.approved === p.total ? "check" : review ? "review" : "edit"
-                      }
-                    />
-                    {docState(d)}
-                  </span>
-                  <span className="progress-cell">
-                    {p.total > 0 && (
-                      <>
-                        {value} de {p.total} {review ? "aprovados" : "traduzidos"}
-                        <Meter
-                          value={value}
-                          total={p.total}
-                          label={review ? "Segmentos aprovados" : "Segmentos traduzidos"}
-                        />
-                      </>
-                    )}
-                  </span>
-                  <Icon name="chevron" />
-                </button>
-              );
-            })}
+            {list.map((d) => (
+              <DocumentRow key={d.id} doc={d} navigate={navigate} />
+            ))}
           </div>
           {!list.length && (
             <p className="empty">
@@ -322,6 +298,176 @@ export function ProjectView({
         </>
       )}
     </>
+  );
+}
+function DocumentRow({
+  doc: d,
+  navigate,
+  projectName,
+  page,
+}: {
+  doc: Doc;
+  navigate: Navigate;
+  projectName?: string;
+  page?: string;
+}) {
+  const p = d.progress || emptyProgress;
+  const review =
+    d.mode === "review" || (p.total > 0 && p.translated === p.total) || !!p.suggestions;
+  const value = review ? p.approved : p.translated;
+  return (
+    <RouteLink
+      className="doc-row"
+      navigate={navigate}
+      project={d.project_id}
+      doc={d.id}
+      page={page}
+    >
+      <span className="doc-title">
+        <Icon name="file" />
+        <span>
+          <strong>{d.name}</strong>
+          <small>{[projectName, formatName(d.format)].filter(Boolean).join(" · ")}</small>
+        </span>
+      </span>
+      <span className="state">
+        <Icon name={p.total > 0 && p.approved === p.total ? "check" : review ? "review" : "edit"} />
+        {docState(d)}
+      </span>
+      <span className="progress-cell">
+        {p.total > 0 && (
+          <>
+            {value} de {p.total} {review ? "aprovados" : "traduzidos"}
+            <Meter
+              value={value}
+              total={p.total}
+              label={review ? "Segmentos aprovados" : "Segmentos traduzidos"}
+            />
+          </>
+        )}
+      </span>
+      <Icon name="chevron" />
+    </RouteLink>
+  );
+}
+export function WorkQueue({
+  mode,
+  projects,
+  docs,
+  navigate,
+  user,
+}: Pick<Common, "projects" | "docs" | "navigate" | "user"> & { mode: "translation" | "review" }) {
+  const [query, setQuery] = useState("");
+  const [scope, setScope] = useState("");
+  const review = mode === "review",
+    page = review ? "reviews" : "translations";
+  const list = (docs || []).filter((d) => {
+    const p = d.progress || emptyProgress;
+    const inQueue = review
+      ? d.mode === "review" || p.suggestions > 0 || (p.total > 0 && p.translated === p.total)
+      : d.mode === "translation";
+    return (
+      inQueue &&
+      (!scope || scope === d.project_id) &&
+      d.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
+    );
+  });
+  const canImport = projects.some((p) => p.role !== "reader");
+  return (
+    <>
+      <header className="page-head">
+        <h1>{review ? "Revisão" : "Tradução"}</h1>
+        {canImport && (
+          <RouteLink
+            className="button primary"
+            navigate={navigate}
+            page={review ? "new-review" : "new-translation"}
+          >
+            <Icon name="plus" />
+            {review ? "Nova revisão" : "Nova tradução"}
+          </RouteLink>
+        )}
+      </header>
+      <div className="toolbar queue-filters">
+        <Search value={query} onChange={setQuery} label="Pesquisar documentos" />
+        <label>
+          Projeto
+          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+            <option value="">Todos os projetos</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="doc-list">
+        <div className="doc-row list-head">
+          <span>Documento</span>
+          <span>Estado</span>
+          <span>Progresso</span>
+        </div>
+        {list.map((d) => (
+          <DocumentRow
+            key={d.id}
+            doc={d}
+            navigate={navigate}
+            page={page}
+            projectName={projects.find((p) => p.id === d.project_id)?.name}
+          />
+        ))}
+      </div>
+      {!list.length && (
+        <div className="empty">
+          <p>
+            {!docs
+              ? "A abrir documentos…"
+              : query || scope
+                ? "Nenhum documento corresponde à pesquisa."
+                : review
+                  ? "Ainda não há traduções para rever."
+                  : "Ainda não há documentos para traduzir."}
+          </p>
+          {docs && !projects.length && (
+            <RouteLink className="crumb" navigate={navigate} page="projects">
+              {user.Owner
+                ? "Abrir Projetos para criar o primeiro projeto"
+                : "Ver projetos atribuídos"}
+            </RouteLink>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+export function NewWork({
+  mode,
+  projects,
+  navigate,
+  setError,
+}: Pick<Common, "projects" | "navigate" | "setError"> & { mode: "translation" | "review" }) {
+  const writable = projects.filter((p) => p.role !== "reader");
+  if (!writable.length)
+    return (
+      <>
+        <header className="page-head">
+          <h1>{mode === "review" ? "Nova revisão" : "Nova tradução"}</h1>
+        </header>
+        <p className="empty">Precisas de um projeto com permissão de edição.</p>
+        <RouteLink className="button" navigate={navigate} page="projects">
+          Ver projetos
+        </RouteLink>
+      </>
+    );
+  return (
+    <ImportDocument
+      project={writable[0]}
+      projects={writable}
+      initialMode={mode}
+      navigate={navigate}
+      setError={setError}
+    />
   );
 }
 type Format = "txt" | "md" | "docx";
@@ -384,15 +530,21 @@ function UploadField({
   );
 }
 function ImportDocument({
-  project,
+  project: initialProject,
+  projects,
+  initialMode,
   navigate,
   setError,
 }: {
   project: Project;
+  projects?: Project[];
+  initialMode?: "translation" | "review";
   navigate: Navigate;
   setError: ErrorHandler;
 }) {
-  const [mode, setMode] = useState<"translation" | "review">("translation");
+  const [mode, setMode] = useState<"translation" | "review">(initialMode || "translation");
+  const [projectId, setProjectId] = useState(initialProject.id);
+  const project = projects?.find((p) => p.id === projectId) || initialProject;
   const [format, setFormat] = useState<Format>("txt");
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
@@ -463,7 +615,7 @@ function ImportDocument({
         "POST",
         data,
       );
-      navigate(project.id, created.id);
+      navigate(project.id, created.id, mode === "review" ? "reviews" : "translations");
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -474,27 +626,57 @@ function ImportDocument({
     <>
       <header className="page-head">
         <div>
-          <button className="crumb" onClick={() => navigate(project.id)}>
-            Projetos / {project.name}
-          </button>
-          <h1>Novo documento</h1>
+          {initialMode ? (
+            <RouteLink
+              className="crumb"
+              navigate={navigate}
+              page={mode === "review" ? "reviews" : "translations"}
+            >
+              {mode === "review" ? "Revisão" : "Tradução"}
+            </RouteLink>
+          ) : (
+            <RouteLink className="crumb" navigate={navigate} project={project.id}>
+              {project.name}
+            </RouteLink>
+          )}
+          <h1>
+            {initialMode
+              ? mode === "review"
+                ? "Nova revisão"
+                : "Nova tradução"
+              : "Novo documento"}
+          </h1>
         </div>
       </header>
       <form className="intake stack" onSubmit={upload}>
-        <fieldset className="mode-choice">
-          <legend className="sr-only">Tipo de trabalho</legend>
-          {(
-            [
-              ["translation", "Traduzir um original"],
-              ["review", "Rever uma tradução existente"],
-            ] as const
-          ).map(([v, title]) => (
-            <label key={v}>
-              <input type="radio" name="mode" checked={mode === v} onChange={() => setMode(v)} />
-              {title}
-            </label>
-          ))}
-        </fieldset>
+        {projects && (
+          <label>
+            Projeto
+            <select value={project.id} onChange={(e) => setProjectId(e.target.value)}>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {!initialMode && (
+          <fieldset className="mode-choice">
+            <legend className="sr-only">Tipo de trabalho</legend>
+            {(
+              [
+                ["translation", "Traduzir um original"],
+                ["review", "Rever uma tradução existente"],
+              ] as const
+            ).map(([v, title]) => (
+              <label key={v}>
+                <input type="radio" name="mode" checked={mode === v} onChange={() => setMode(v)} />
+                {title}
+              </label>
+            ))}
+          </fieldset>
+        )}
         <UploadField
           label="Original"
           file={original}

@@ -145,6 +145,17 @@ func (s *server) loginStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "login unavailable", 503)
 		return
 	}
+	if r.URL.Query().Get("account") == "choose" {
+		authorize, parseErr := url.Parse(location)
+		if parseErr != nil {
+			http.Error(w, "Não foi possível iniciar a sessão.", 503)
+			return
+		}
+		q := authorize.Query()
+		q.Set("prompt", "select_account")
+		authorize.RawQuery = q.Encode()
+		location = authorize.String()
+	}
 	id := randomHex(32)
 	b, _ := json.Marshal(tx)
 	if _, err = s.db.Exec("INSERT INTO login_tx(id,value,created) VALUES(?,?,?)", tokenHash(id), string(b), time.Now().Unix()); err != nil {

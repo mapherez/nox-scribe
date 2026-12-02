@@ -12,13 +12,14 @@ import { request, readIfChanged } from "./api";
 import { Diff, SegmentRow } from "./Segments";
 import { ExportSheet } from "./ExportSheet";
 import { Drafts } from "./drafts";
-import { Icon, Meter, Modal, NavItem, Notice, Search, Shell } from "./ui";
+import { Icon, Meter, Modal, Notice, RouteLink, Search } from "./ui";
 import {
   counts,
   editable,
   language,
   outline,
   positionKey,
+  readingSizeKey,
   proposal,
   readStored,
   storeValue,
@@ -74,7 +75,6 @@ export function Editor({
   initialPage,
   navigate,
   guard,
-  logout,
 }: {
   user: User;
   project: Project;
@@ -82,7 +82,6 @@ export function Editor({
   initialPage: string | null;
   navigate: Navigate;
   guard: LeaveGuard;
-  logout: () => void;
 }) {
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [doc, setDoc] = useState<Doc | null>(null);
@@ -106,7 +105,7 @@ export function Editor({
   const [terms, setTerms] = useState<Term[]>([]);
   const [model, setModel] = useState(project.model);
   const [models, setModels] = useState<string[]>([]);
-  const sizeKey = "scribe:reading-size:" + encodeURIComponent(user.Subject);
+  const sizeKey = readingSizeKey(user.Subject);
   const [textSize, setTextSize] = useState(() => readStored<string>(sizeKey) || "normal");
   const [format, setFormat] = useState("");
 
@@ -129,6 +128,9 @@ export function Editor({
   }, []);
   const [drafts] = useState(() => Drafts.forDocument(user.Subject, id, update));
   useSyncExternalStore(drafts.subscribe, drafts.snapshot);
+  useEffect(() => {
+    if (doc?.name) document.title = doc.name + " · nox-scribe";
+  }, [doc?.name]);
   const path = "/api/documents/" + id;
   const refresh = useCallback(async () => {
     const number = ++requestNumber.current,
@@ -421,30 +423,6 @@ export function Editor({
   const unapproved = progress.total - progress.approved;
   const warnings = segments.filter((b) => b.qa?.some((q) => !q.dismissed)).length;
   const activeSection = sections.filter((s) => s.index < activeNumber).at(-1)?.id;
-  const sidebar = (
-    <>
-      <NavItem icon="back" onClick={() => navigate(project.id)}>
-        Documentos
-      </NavItem>
-      <div className="nav-heading">Índice</div>
-      {sections.map((s) => (
-        <NavItem key={s.id} active={s.id === activeSection} onClick={() => openSection(s.id)}>
-          {s.title}
-        </NavItem>
-      ))}
-      <div className="nav-tools">
-        <NavItem icon="book" onClick={() => setPanel("glossary")}>
-          Glossário
-        </NavItem>
-        <NavItem icon="memory" onClick={() => setPanel("memory")}>
-          Memória
-        </NavItem>
-        <NavItem icon="history" onClick={() => setPanel("history")}>
-          Histórico
-        </NavItem>
-      </div>
-    </>
-  );
   const filterOptions: [Filter, string, number][] = [
     ["all", "Todos", progress.total],
     ["missing", "Por traduzir", missing],
@@ -463,7 +441,7 @@ export function Editor({
   const currentCount = showProgress ? progress.approved : progress.translated;
   const recentHistory = history.filter((h) => historyFilter === "all" || h.block_id === active?.id);
   return (
-    <Shell sidebar={sidebar} user={user} home={() => navigate()} logout={logout}>
+    <>
       <div
         className="document-workspace"
         data-size={textSize}
@@ -494,10 +472,15 @@ export function Editor({
           <>
             <header className="page-head editor-head">
               <div>
-                <button className="crumb" onClick={() => navigate(project.id)}>
-                  Projetos / {project.name} /{" "}
-                  {doc.mode === "review" || filter === "suggestions" ? "Revisão" : "Tradução"}
-                </button>
+                <nav className="crumbs" aria-label="Localização">
+                  <RouteLink page="projects" navigate={navigate}>
+                    Projetos
+                  </RouteLink>
+                  <Icon name="chevron" />
+                  <RouteLink project={project.id} navigate={navigate}>
+                    {project.name}
+                  </RouteLink>
+                </nav>
                 <h1>{doc.name}</h1>
               </div>
               <div className="actions">
@@ -615,18 +598,16 @@ export function Editor({
                 <div ref={toolbarRef} className="editor-topbar">
                   <div className="editor-toolbar">
                     <div className="filters" aria-label="Filtrar segmentos">
-                      {filterOptions
-                        .filter(([key, , n]) => key === "all" || n > 0 || key === filter)
-                        .map(([key, title, n]) => (
-                          <button
-                            key={key}
-                            aria-pressed={filter === key}
-                            onClick={() => selectFilter(key)}
-                          >
-                            {title}
-                            {key !== "all" && <small> · {n}</small>}
-                          </button>
-                        ))}
+                      {filterOptions.map(([key, title, n]) => (
+                        <button
+                          key={key}
+                          aria-pressed={filter === key}
+                          onClick={() => selectFilter(key)}
+                        >
+                          {title}
+                          {key !== "all" && <small> · {n}</small>}
+                        </button>
+                      ))}
                     </div>
                     <Search
                       value={query}
@@ -651,32 +632,73 @@ export function Editor({
                   <div className="editor-controls">
                     {!reader && (
                       <>
-                        {doc.mode === "translation" && missing > 0 && (
+                        {doc.mode === "translation" && (
                           <button
                             className="button"
-                            disabled={!!running || locked}
+                            disabled={!!running || locked || !missing}
+                            title={!missing ? "Todos os segmentos já têm tradução." : undefined}
                             onClick={() => start("translate")}
                           >
                             Traduzir{" "}
-                            {missing === progress.total
+                            {!missing || missing === progress.total
                               ? "documento"
-                              : "os " + missing + " em falta"}
+                              : missing === 1
+                                ? "o segmento em falta"
+                                : "os " + missing + " em falta"}
                           </button>
                         )}
-                        {!missing && progress.total > 0 && (
-                          <button
-                            className="button"
-                            disabled={!!running || locked}
-                            onClick={() => start("review")}
-                          >
-                            {doc.mode === "review" ? "Rever documento" : "Rever tradução"}
-                          </button>
-                        )}
+                        <button
+                          className="button"
+                          disabled={!!running || locked || !!missing || !progress.total}
+                          title={
+                            missing
+                              ? "Traduz os segmentos em falta antes de iniciar a revisão."
+                              : undefined
+                          }
+                          onClick={() => start("review")}
+                        >
+                          {doc.mode === "review" ? "Rever documento" : "Rever tradução"}
+                        </button>
                       </>
                     )}
-                    <button className="text-action" onClick={() => setPanel("options")}>
-                      Opções do editor
-                    </button>
+                    <label className="outline-select">
+                      <span>Índice</span>
+                      <select
+                        aria-label="Ir para uma secção do documento"
+                        disabled={!sections.length}
+                        value={activeSection || ""}
+                        onChange={(e) => openSection(e.target.value)}
+                      >
+                        {!activeSection && <option value="">Escolher secção</option>}
+                        {sections.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.title}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div
+                      className="document-tools"
+                      role="group"
+                      aria-label="Ferramentas do documento"
+                    >
+                      <button onClick={() => setPanel("glossary")}>
+                        <Icon name="book" />
+                        Glossário
+                      </button>
+                      <button onClick={() => setPanel("memory")}>
+                        <Icon name="memory" />
+                        Memória
+                      </button>
+                      <button onClick={() => setPanel("history")}>
+                        <Icon name="history" />
+                        Histórico
+                      </button>
+                      <button onClick={() => setPanel("options")}>
+                        <Icon name="settings" />
+                        Opções
+                      </button>
+                    </div>
                   </div>
                   <div className="segment-head" aria-hidden="true">
                     <span />
@@ -942,6 +964,6 @@ export function Editor({
           )}
         </Modal>
       )}
-    </Shell>
+    </>
   );
 }

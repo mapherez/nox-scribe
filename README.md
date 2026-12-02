@@ -15,7 +15,21 @@ Webapp local para tradução e revisão bilingue com modelos servidos pelo oMLX 
 3. Se o acesso for pelo Twingate, configure `NOX_SCRIBE_BIND_ADDRESS` com o IP local do Mac acessível ao Twingate e publique apenas essa combinação IP/porta como recurso privado. Para uso apenas no próprio Mac, use `127.0.0.1` e `http://127.0.0.1:8097` como origem.
 4. Execute `docker compose up -d --build` e abra `NOX_SCRIBE_PUBLIC_URL`. O serviço pontual `auth-setup` regista a callback privada no nox-auth; a sua saída com código 0 é normal.
 
-O nox-scribe **não** recebe as credenciais Google. Para permitir uma nova conta, adicione o email a `NOX_AUTH_ALLOWED_EMAILS` no `.env` do nox-auth e recrie esse serviço. Depois, o proprietário atribui à conta um projeto e o papel de editor ou leitor no nox-scribe. A página de projetos só gere estas permissões locais.
+### Entrada de um colaborador
+
+1. Na instalação do **nox-auth**, acrescente o email Google da pessoa a `NOX_AUTH_ALLOWED_EMAILS` no `.env`, mantendo os emails existentes. Aplique a configuração recriando o serviço Auth com o volume de dados existente. Esta autorização é válida para a suite. [Configuração do NoX Login](https://github.com/mapherez/nox-auth#update-or-change-allowed-accounts)
+2. No **nox-scribe**, abra **Colaboradores** na barra principal e adicione o email. Pode fazê-lo antes de criar projetos. Em **Gerir projetos**, escolha **Editor** ou **Leitor** para cada projeto. As atribuições existentes aparecem nesta lista após a atualização.
+3. No ecrã de entrada, a pessoa pode escolher **Escolher outra conta Google**. Com uma sessão aberta, **Definições → Mudar de conta** abre o seletor de contas. **Último acesso ao Scribe** regista a abertura da aplicação com uma sessão autenticada a partir desta versão.
+
+### Acesso exclusivo ao Scribe
+
+A autorização atual do NoX Login abrange a suite. Para permitir que um proprietário convide alguém exclusivamente para o Scribe, seria preciso alterar o contrato entre os dois serviços.
+
+| Componente                     | Alteração necessária                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Política e sessões do NoX Auth | Guardar concessões e revogações por aplicação e conta. Consultar a concessão do cliente que iniciou o login na callback Google, na reutilização da sessão e na revalidação das credenciais. A lista global continuaria a representar o acesso à suite. [Admissão durante o login](https://github.com/mapherez/nox-auth/blob/v0.0.1/internal/auth/server.go#L347) · [Persistência e admissão](https://github.com/mapherez/nox-auth/blob/v0.0.1/internal/auth/store.go#L201)                                                                                 |
+| Credenciais e cliente Go       | Distinguir a admissão no Scribe do privilégio administrativo da suite. Hoje, a emissão de identidade atribui `nox_admin` e o cliente Go exige esse sinal tanto na entrada como na revalidação. Uma conta convidada precisa de uma credencial limitada ao cliente Scribe. [Emissão](https://github.com/mapherez/nox-auth/blob/v0.0.1/internal/auth/store.go#L404) · [Validação no cliente](https://github.com/mapherez/nox-auth/blob/v0.0.1/client/client.go#L154)                                                                                          |
+| Comunicação do Scribe com Auth | Após autorização do proprietário, o servidor do Scribe teria de pedir a concessão ou revogação por uma operação privada limitada ao próprio cliente e confirmar o resultado na página **Colaboradores**. Uma falha entre os serviços precisaria de permitir nova tentativa. O endpoint de admissão documentado a partir do serviço Auth v0.0.2 apenas consulta o estado para credenciais independentes. [Contrato da integração](https://github.com/mapherez/nox-auth/blob/main/docs/integration.md#independent-application-credentials-account-admission) |
 
 ## Fluxo de trabalho
 
@@ -24,6 +38,8 @@ O nox-scribe **não** recebe as credenciais Google. Para permitir uma nova conta
 3. **Importar e traduzir** ou **Importar e iniciar revisão** coloca o trabalho na fila. **Só importar** permite iniciá-lo mais tarde. A área de trabalho permite retomar o último segmento neste navegador.
 4. Edite na coluna da tradução. O editor guarda o rascunho automaticamente. **Aplicar alteração** incorpora uma proposta e **Manter a minha versão** conserva o texto editado. **Aprovar e avançar** confirma o segmento na memória do projeto. Os filtros permitem encontrar traduções em falta, sugestões e avisos. O proprietário pode promover traduções aprovadas a uma memória partilhada nos recursos do projeto.
 5. Em **Exportar**, verifique o progresso e descarregue a versão guardada em TXT, Markdown ou DOCX. Um documento totalmente traduzido com segmentos por aprovar pode ser exportado como rascunho.
+
+No telemóvel e no tablet, o botão **☰** abre a navegação pela esquerda. No desktop, a barra lateral está visível por defeito e pode ser recolhida. **Tradução**, **Revisão**, **Colaboradores** e **Definições** mantêm a mesma posição em todos os ecrãs. **Definições** reúne a sessão, o tamanho do texto e, para o proprietário, o modelo predefinido da área de trabalho. O modelo escolhido para uma tarefa tem prioridade sobre o do projeto, seguido da predefinição da aplicação e de `OMLX_DEFAULT_MODEL`.
 
 Os ficheiros DOCX incluem texto do corpo e de tabelas e mantêm estilos de parágrafo e negrito/itálico simples. Se houver texto em cabeçalhos, rodapés, notas, caixas, hiperligações ou outros elementos não suportados, a importação mostra o que não será processado e pede uma decisão. Em Markdown, blocos de código cercados por ``` são protegidos; confirme a sintaxe de elementos Markdown mais complexos antes de entregar. PDF e EPUB ficam fora desta versão.
 
@@ -46,6 +62,8 @@ npm run prepush  # check, todos os testes e build da interface
 ```
 
 `npm run format` altera os ficheiros; `npm run prepush` apenas verifica. O Vite+ cobre a interface, enquanto os testes Go e Python continuam nos respetivos runtimes. O Docker faz o build da interface com a mesma versão de Vite+ definida no lockfile.
+
+Depois de gerar o build em `web/dist`, `npm run test:browser --prefix web` verifica a navegação no Google Chrome com um perfil temporário. Os testes usam os ficheiros do build e simulam os pedidos de rede em memória.
 
 `docker compose config --quiet` valida a configuração do Compose. Para validar o sistema completo, use um nox-auth e um oMLX ativos: entre com uma conta permitida, crie um projeto, importe uma amostra curta, traduza, reveja uma tradução externa e exporte. Teste também uma conta recusada e um colaborador com acesso apenas de leitura.
 

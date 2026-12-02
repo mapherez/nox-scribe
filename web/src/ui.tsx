@@ -1,5 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { User } from "./workspace";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
+import { readStored, routeHref, storeValue, type Navigate, type User } from "./workspace";
 export type IconName =
   | "home"
   | "folder"
@@ -10,6 +18,10 @@ export type IconName =
   | "back"
   | "check"
   | "menu"
+  | "collapse"
+  | "people"
+  | "settings"
+  | "translate"
   | "history"
   | "memory"
   | "warning"
@@ -28,7 +40,12 @@ const paths: Record<IconName, string> = {
   arrow: "M3 12h17m-7-7 7 7-7 7",
   back: "M21 12H4m7-7-7 7 7 7",
   check: "m3 12 6 6L21 5",
-  menu: "M3 5h18M3 12h18M3 19h18",
+  menu: "M3 6h18M3 12h18M3 18h18",
+  collapse: "M3 4h18v16H3z M9 4v16m8-11-3 3 3 3",
+  people:
+    "M16 21v-2a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v2 M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M16 3a4 4 0 0 1 0 8 M17 14a5 5 0 0 1 4 5v2",
+  settings: "M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10 M10 3v6m4 0v6M7 15v6",
+  translate: "M2 5h12M8 2v3m4 0c-.6 5-4 9-9 12m2-9c1 3 4 5 7 7m1 6 4-11 5 11m-7-4h5",
   history: "M3 4v6h6 M4 10a9 9 0 1 1 0 6 M12 7v6l4 2",
   memory: "M3 6c0-5 18-5 18 0s-18 5-18 0zm0 0v12c0 5 18 5 18 0V6M3 12c0 5 18 5 18 0",
   warning: "M12 3 2 21h20z M12 9v5m0 3v1",
@@ -64,78 +81,228 @@ export function Brand() {
     </>
   );
 }
-export function NavItem({
+const destinations = [
+  ["home", "Início", "home"],
+  ["projects", "Projetos", "folder"],
+  ["translations", "Tradução", "translate"],
+  ["reviews", "Revisão", "review"],
+  ["glossaries", "Glossários", "book"],
+  ["memories", "Memórias", "memory"],
+  ["people", "Colaboradores", "people"],
+  ["settings", "Definições", "settings"],
+] as const;
+export type Destination = (typeof destinations)[number][0];
+export function currentDestination(
+  project: string | null,
+  doc: string | null,
+  page: string | null,
+): Destination {
+  if (page === "suggestions" || page === "new-review") return "reviews";
+  if (page === "new-translation") return "translations";
+  if (page === "resources") return "glossaries";
+  if (project && !doc) return "projects";
+  return destinations.find(([id]) => id === page)?.[0] || (project ? "projects" : "home");
+}
+export function RouteLink({
+  project,
+  doc,
+  page,
+  navigate,
   children,
-  icon,
-  active,
-  onClick,
+  className,
+  current,
+  title,
+  label,
 }: {
+  project?: string;
+  doc?: string;
+  page?: string;
+  navigate: Navigate;
   children: ReactNode;
-  icon?: IconName;
-  active?: boolean;
-  onClick: () => void;
+  className?: string;
+  current?: boolean;
+  label?: string;
+  title?: string;
 }) {
+  const follow = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.defaultPrevented || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)
+      return;
+    e.preventDefault();
+    navigate(project, doc, page);
+  };
   return (
-    <button
-      type="button"
-      className={"nav" + (active ? " active" : "")}
-      aria-current={active ? "page" : undefined}
-      onClick={onClick}
+    <a
+      className={className}
+      href={routeHref(project, doc, page)}
+      aria-label={label}
+      title={title}
+      aria-current={current ? "page" : undefined}
+      onClick={follow}
     >
-      {icon && <Icon name={icon} />}
-      <span>{children}</span>
-    </button>
+      {children}
+    </a>
   );
+}
+const narrowNavigation = "(max-width: 960px)";
+function subscribeNavWidth(notify: () => void) {
+  const match = window.matchMedia(narrowNavigation);
+  match.addEventListener("change", notify);
+  return () => match.removeEventListener("change", notify);
 }
 export function Shell({
   children,
-  sidebar,
+  active,
   user,
-  home,
-  logout,
+  navigate,
+  menuOpen,
+  openMenu,
+  closeMenu,
 }: {
   children: ReactNode;
-  sidebar: ReactNode;
+  active: Destination;
   user: User;
-  home: () => void;
-  logout: () => void;
+  navigate: Navigate;
+  menuOpen: boolean;
+  openMenu: () => void;
+  closeMenu: () => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const narrow = useSyncExternalStore(
+    subscribeNavWidth,
+    () => window.matchMedia(narrowNavigation).matches,
+    () => false,
+  );
+  const preference = "scribe:compact-sidebar:" + encodeURIComponent(user.Subject);
+  const [collapsed, setCollapsed] = useState(() => readStored<boolean>(preference) === true);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    if (!narrow) {
+      closeMenu();
+      return;
+    }
+    const el = dialog.current;
+    if (!el) return;
+    el.showModal();
+    const previous = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = "hidden";
+    return () => {
+      el.close();
+      document.documentElement.style.overflow = previous;
+    };
+  }, [menuOpen, narrow, closeMenu]);
+  const brand = (
+    <RouteLink className="brand" label="nox-scribe · Início" navigate={navigate}>
+      <Brand />
+    </RouteLink>
+  );
+  const items = (
+    <nav id="primary-navigation" className="primary-nav" aria-label="Navegação principal">
+      {destinations.map(([id, label, icon]) => (
+        <RouteLink
+          key={id}
+          className="nav"
+          current={id === active}
+          navigate={navigate}
+          page={id === "home" ? undefined : id}
+          label={label}
+          title={!narrow && collapsed ? label : undefined}
+        >
+          <Icon name={icon} />
+          <span>{label}</span>
+        </RouteLink>
+      ))}
+    </nav>
+  );
+  const account = (
+    <div className="account">
+      <span className="avatar" aria-hidden="true">
+        {Array.from((user.Name || user.Email).trim())[0]?.toLocaleUpperCase()}
+      </span>
+      <div>
+        <strong>{user.Name || user.Email}</strong>
+        <small>{user.Owner ? "Proprietário" : "Colaborador"}</small>
+      </div>
+    </div>
+  );
   return (
-    <div className="app">
+    <div className={"app" + (!narrow && collapsed ? " rail-compact" : "")}>
       <a className="skip" href="#content">
         Ir para o conteúdo
       </a>
-      <aside className={"sidebar" + (open ? " open" : "")}>
-        <div className="brand-bar">
-          <button className="brand" aria-label="nox-scribe · Início" onClick={home}>
-            <Brand />
-          </button>
-          <button
-            className="menu-toggle"
-            onClick={() => setOpen(!open)}
-            aria-expanded={open}
-            aria-controls="app-navigation"
-          >
-            <Icon name={open ? "close" : "menu"} />
-            Menu
-          </button>
-        </div>
-        <div className="side-content" id="app-navigation">
-          <nav
-            aria-label="Navegação"
+      {narrow ? (
+        <>
+          <header className="mobile-bar">
+            <button
+              type="button"
+              className="nav-toggle"
+              aria-label="Abrir menu de navegação"
+              aria-expanded={menuOpen}
+              aria-controls="navigation-drawer"
+              aria-haspopup="dialog"
+              onClick={openMenu}
+            >
+              <Icon name="menu" />
+            </button>
+            {brand}
+          </header>
+          <dialog
+            ref={dialog}
+            id="navigation-drawer"
+            className="navigation-drawer"
+            aria-label="Menu de navegação"
+            inert={!menuOpen}
+            aria-hidden={menuOpen ? undefined : true}
+            onCancel={(e) => {
+              e.preventDefault();
+              closeMenu();
+            }}
             onClick={(e) => {
-              if ((e.target as HTMLElement).closest("button")) setOpen(false);
+              if (
+                e.target === e.currentTarget &&
+                e.clientX >= e.currentTarget.getBoundingClientRect().right
+              )
+                closeMenu();
             }}
           >
-            {sidebar}
-          </nav>
-          <div className="account">
-            <span title={user.Email}>{user.Name || user.Email}</span>
-            <button onClick={logout}>Sair</button>
+            <div className="drawer-mast">
+              {brand}
+              <button
+                type="button"
+                className="nav-toggle"
+                autoFocus
+                aria-label="Fechar menu"
+                onClick={closeMenu}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+            {items}
+            {account}
+          </dialog>
+        </>
+      ) : (
+        <aside className="sidebar">
+          <div className="rail-mast">
+            {!collapsed && brand}
+            <button
+              type="button"
+              className="nav-toggle"
+              aria-expanded={!collapsed}
+              aria-controls="primary-navigation"
+              aria-label={collapsed ? "Expandir barra lateral" : "Recolher barra lateral"}
+              title={collapsed ? "Expandir barra lateral" : "Recolher barra lateral"}
+              onClick={() => {
+                setCollapsed(!collapsed);
+                storeValue(preference, !collapsed);
+              }}
+            >
+              <Icon name={collapsed ? "menu" : "collapse"} />
+            </button>
           </div>
-        </div>
-      </aside>
+          {items}
+          {account}
+        </aside>
+      )}
       <main id="content" className="main" tabIndex={-1}>
         {children}
       </main>
