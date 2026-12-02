@@ -20,10 +20,10 @@ O nox-scribe **não** recebe as credenciais Google. Para permitir uma nova conta
 ## Fluxo de trabalho
 
 1. Crie um projeto com línguas explícitas e um perfil de tom, público e domínio. Pode associar glossários e coleções de memória reutilizáveis.
-2. Importe um original para **Tradução** ou um par original/tradução para **Revisão**. Formatos: TXT, Markdown e DOCX. Em revisão, ambos os ficheiros devem ter a mesma divisão de parágrafos e tabelas.
-3. Inicie a tarefa. A fila processa um trabalho de inferência de cada vez e mostra progresso por segmento. Pode fechar a página e voltar depois.
-4. Edite e aprove segmentos. Sugestões de revisão podem ser aceites ou rejeitadas. Avisos de integridade podem ser dispensados com justificação. Traduções aprovadas entram na memória do projeto; o proprietário pode promovê-las a uma coleção reutilizável.
-5. Crie uma exportação TXT, Markdown ou DOCX e descarregue a versão guardada.
+2. Em **Novo documento**, selecione **Traduzir um original** ou **Rever uma tradução existente**. Pode importar TXT, Markdown e DOCX. Para rever uma tradução, o original e a tradução devem ter a mesma divisão de parágrafos e tabelas.
+3. **Importar e traduzir** ou **Importar e iniciar revisão** coloca o trabalho na fila. **Só importar** permite iniciá-lo mais tarde. A área de trabalho permite retomar o último segmento neste navegador.
+4. Edite na coluna da tradução. O editor guarda o rascunho automaticamente. **Aplicar alteração** incorpora uma proposta e **Manter a minha versão** conserva o texto editado. **Aprovar e avançar** confirma o segmento na memória do projeto. Os filtros permitem encontrar traduções em falta, sugestões e avisos. O proprietário pode promover traduções aprovadas a uma memória partilhada nos recursos do projeto.
+5. Em **Exportar**, verifique o progresso e descarregue a versão guardada em TXT, Markdown ou DOCX. Um documento totalmente traduzido com segmentos por aprovar pode ser exportado como rascunho.
 
 Os ficheiros DOCX incluem texto do corpo e de tabelas e mantêm estilos de parágrafo e negrito/itálico simples. Se houver texto em cabeçalhos, rodapés, notas, caixas, hiperligações ou outros elementos não suportados, a importação mostra o que não será processado e pede uma decisão. Em Markdown, blocos de código cercados por ``` são protegidos; confirme a sintaxe de elementos Markdown mais complexos antes de entregar. PDF e EPUB ficam fora desta versão.
 

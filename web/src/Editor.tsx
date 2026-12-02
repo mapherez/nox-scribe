@@ -1,0 +1,947 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MutableRefObject,
+} from "react";
+import { request, readIfChanged } from "./api";
+import { Diff, SegmentRow } from "./Segments";
+import { ExportSheet } from "./ExportSheet";
+import { Drafts } from "./drafts";
+import { Icon, Meter, Modal, NavItem, Notice, Search, Shell } from "./ui";
+import {
+  counts,
+  editable,
+  language,
+  outline,
+  positionKey,
+  proposal,
+  readStored,
+  storeValue,
+  timeLabel,
+  type Block,
+  type Change,
+  type Doc,
+  type Job,
+  type Navigate,
+  type Position,
+  type Project,
+  type Term,
+  type User,
+  type Version,
+} from "./workspace";
+
+type Filter = "all" | "missing" | "pending" | "suggestions" | "warnings";
+type Panel = "export" | "history" | "glossary" | "memory" | "options" | null;
+export type LeaveGuard = MutableRefObject<(() => Promise<boolean>) | null>;
+const jobLabels: Record<string, string> = {
+  import: "Importação",
+  translate: "Tradução",
+  review: "Revisão",
+  export: "Exportação",
+};
+const changeLabels: Record<string, string> = {
+  edit: "Editou a tradução",
+  approve: "Aprovou o segmento",
+  ai_translate: "Tradução automática",
+  apply_suggestion: "Aplicou a proposta",
+  accept_suggestion: "Aplicou e aprovou a proposta",
+  reject_suggestion: "Manteve a sua versão",
+  dismiss_qa: "Dispensou um aviso",
+};
+function matches(b: Block, filter: Filter) {
+  switch (filter) {
+    case "missing":
+      return !b.target.trim();
+    case "pending":
+      return b.status !== "approved" || !b.target.trim();
+    case "suggestions":
+      return !!proposal(b);
+    case "warnings":
+      return !!b.qa?.some((q) => !q.dismissed);
+    default:
+      return true;
+  }
+}
+export function Editor({
+  user,
+  project,
+  id,
+  initialPage,
+  navigate,
+  guard,
+  logout,
+}: {
+  user: User;
+  project: Project;
+  id: string;
+  initialPage: string | null;
+  navigate: Navigate;
+  guard: LeaveGuard;
+  logout: () => void;
+}) {
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [doc, setDoc] = useState<Doc | null>(null);
+  const current = useRef<Doc | null>(null);
+  const validator = useRef("");
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [activeId, setActiveId] = useState("");
+  const [pinnedId, setPinnedId] = useState("");
+  const [filter, setFilter] = useState<Filter>(
+    initialPage === "suggestions" ? "suggestions" : "all",
+  );
+  const [query, setQuery] = useState("");
+  const [panel, setPanel] = useState<Panel>(null);
+  const [resourceQuery, setResourceQuery] = useState("");
+  const [history, setHistory] = useState<Change[]>([]);
+  const [historyFilter, setHistoryFilter] = useState<"all" | "segment">("segment");
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [terms, setTerms] = useState<Term[]>([]);
+  const [model, setModel] = useState(project.model);
+  const [models, setModels] = useState<string[]>([]);
+  const sizeKey = "scribe:reading-size:" + encodeURIComponent(user.Subject);
+  const [textSize, setTextSize] = useState(() => readStored<string>(sizeKey) || "normal");
+  const [format, setFormat] = useState("");
+
+  const [locked, setLocked] = useState(false);
+  const lock = useRef(false);
+  const live = useRef(true);
+  const requestNumber = useRef(0);
+  const mutation = useRef(0);
+  const initSelection = useRef(false);
+  const shouldFocus = useRef(false);
+  const reader = project.role === "reader";
+  const update = useCallback((b: Block) => {
+    if (!live.current || !current.current) return;
+    const next = {
+      ...current.current,
+      blocks: current.current.blocks?.map((old) => (old.id === b.id ? b : old)),
+    };
+    current.current = next;
+    setDoc(next);
+  }, []);
+  const [drafts] = useState(() => Drafts.forDocument(user.Subject, id, update));
+  useSyncExternalStore(drafts.subscribe, drafts.snapshot);
+  const path = "/api/documents/" + id;
+  const refresh = useCallback(async () => {
+    const number = ++requestNumber.current,
+      epoch = drafts.epoch,
+      revision = mutation.current;
+    try {
+      const [d, j, v] = await Promise.all([
+        readIfChanged<Doc>(path, validator.current),
+        request<Job[]>(path + "/jobs"),
+        request<Version[]>(path + "/exports"),
+      ]);
+      if (!live.current || number !== requestNumber.current) return;
+      setJobs(j);
+      setVersions(v);
+      if (d && revision === mutation.current && epoch === drafts.epoch && !drafts.saving) {
+        validator.current = d.etag;
+        current.current = d.value;
+        setDoc(d.value);
+      }
+    } catch (err) {
+      if (live.current && number === requestNumber.current) setError((err as Error).message);
+    }
+  }, [path, drafts]);
+  useEffect(() => {
+    live.current = true;
+    void refresh();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (!document.hidden) await refresh();
+      if (live.current) timer = setTimeout(poll, 4000);
+    };
+    timer = setTimeout(poll, 4000);
+    const visible = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      live.current = false;
+      clearTimeout(timer);
+      requestNumber.current++;
+      document.removeEventListener("visibilitychange", visible);
+      drafts.dispose();
+    };
+  }, [refresh, drafts]);
+  useEffect(() => {
+    const flush = async () => {
+      if (reader) return true;
+      if (lock.current) return false;
+      const ok = await drafts.flush();
+      if (!ok) setError("Resolve a edição pendente antes de sair do documento.");
+      return ok;
+    };
+    guard.current = flush;
+    const before = (e: BeforeUnloadEvent) => {
+      if (!reader && drafts.pending) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", before);
+    if (!reader && drafts.pending) void drafts.flush();
+    return () => {
+      if (guard.current === flush) guard.current = null;
+      window.removeEventListener("beforeunload", before);
+    };
+  }, [guard, reader, drafts]);
+  useEffect(() => {
+    let mounted = true;
+    request<Term[]>("/api/projects/" + project.id + "/terms")
+      .then((x) => {
+        if (mounted) setTerms(x);
+      })
+      .catch((e) => {
+        if (mounted) setError(e.message);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [project.id]);
+  useEffect(() => {
+    let mounted = true;
+    setResourceQuery("");
+    if (panel === "history") {
+      setHistoryLoaded(false);
+      request<Change[]>(path + "/history")
+        .then((h) => {
+          if (mounted) {
+            setHistory(h);
+            setHistoryLoaded(true);
+          }
+        })
+        .catch((e) => {
+          if (mounted) setError(e.message);
+        });
+    }
+    if (panel === "options" && !reader)
+      request<string[]>("/api/models")
+        .then((m) => {
+          if (mounted) setModels(m);
+        })
+        .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [panel, path, reader]);
+  const segments = useMemo(() => (doc?.blocks || []).filter(editable), [doc?.blocks]);
+  const numbers = useMemo(() => new Map(segments.map((b, i) => [b.id, i + 1])), [segments]);
+  const progress = useMemo(() => counts(segments), [segments]);
+  const sections = useMemo(() => outline(segments), [segments]);
+  const visible = useMemo(
+    () =>
+      segments.filter(
+        (b) =>
+          b.id === pinnedId ||
+          (matches(b, filter) &&
+            (!query ||
+              (b.source + " " + b.target).toLocaleLowerCase().includes(query.toLocaleLowerCase()))),
+      ),
+    [segments, filter, query, pinnedId],
+  );
+  const active = visible.find((b) => b.id === activeId) || visible[0];
+  const activeNumber = active ? numbers.get(active.id) || 1 : 0;
+  const pageSize = 80;
+  const firstOnPage =
+    Math.floor(
+      Math.max(
+        0,
+        visible.findIndex((b) => b.id === active?.id),
+      ) / pageSize,
+    ) * pageSize;
+  const pageSegments = visible.slice(firstOnPage, firstOnPage + pageSize);
+  const edit = (b: Block, text: string) => {
+    setPinnedId(b.id);
+    drafts.edit(b, text);
+  };
+  const choose = (blockId: string, focus = false) => {
+    setPinnedId("");
+    shouldFocus.current = focus;
+    setActiveId(blockId);
+  };
+  useEffect(() => {
+    if (!segments.length || initSelection.current) return;
+    initSelection.current = true;
+    const last = readStored<Position>(positionKey(user.Subject, id));
+    const lastBlock = segments.find((b) => b.id === last?.block);
+    const first =
+      (initialPage === "suggestions" ? segments.find((b) => proposal(b)) : lastBlock) ||
+      segments.find((b) => b.status !== "approved") ||
+      segments[0];
+    shouldFocus.current = !!lastBlock || initialPage === "suggestions";
+    setActiveId(first.id);
+  }, [segments, user.Subject, id, initialPage]);
+  useEffect(() => {
+    if (!active || !initSelection.current || !activeId) return;
+    const position: Position = {
+      project: project.id,
+      doc: id,
+      block: active.id,
+      number: activeNumber,
+    };
+    storeValue(positionKey(user.Subject, id), position);
+    storeValue(positionKey(user.Subject), position);
+    if (shouldFocus.current) {
+      shouldFocus.current = false;
+      const row = document.getElementById("segment-" + active.id);
+      row?.scrollIntoView({ block: "nearest" });
+      ((row?.querySelector("textarea:not(:disabled)") as HTMLElement | null) || row)?.focus({
+        preventScroll: true,
+      });
+    }
+  }, [active?.id, activeId, activeNumber, id, project.id, user.Subject]);
+  const openSection = (blockId: string) => {
+    setFilter("all");
+    setQuery("");
+    choose(blockId, true);
+  };
+  const selectFilter = (f: Filter) => {
+    setFilter(f);
+    const first = segments.find((b) => matches(b, f));
+    if (first) choose(first.id);
+  };
+  const writing = async (fn: () => Promise<void>) => {
+    if (reader || lock.current) return;
+    lock.current = true;
+    setLocked(true);
+    setError("");
+    setMessage("");
+    try {
+      if (!(await drafts.flush())) {
+        setError("A edição ainda não foi guardada. Verifica o rascunho.");
+        return;
+      }
+      await fn();
+    } catch (err) {
+      setError((err as Error).message);
+      await refresh();
+    } finally {
+      lock.current = false;
+      if (live.current) setLocked(false);
+    }
+  };
+  async function decide(block: Block, action: string, extra: Record<string, unknown> = {}) {
+    await writing(async () => {
+      const latest = current.current?.blocks?.find((b) => b.id === block.id);
+      if (!latest) return;
+      const body: Record<string, unknown> = {
+        action,
+        target: latest.target,
+        base_target: latest.target,
+        base_status: latest.status,
+        ...extra,
+      };
+      if (action === "dismiss_qa") {
+        const index =
+          latest.qa?.findIndex((q) => q.message === extra.qa_message && !q.dismissed) ?? -1;
+        if (index < 0) {
+          setMessage("O aviso já foi resolvido.");
+          return;
+        }
+        body.qa_index = index;
+      }
+      mutation.current++;
+      const saved = await request<Block>(path + "/blocks/" + block.id, "PATCH", body);
+      mutation.current++;
+      update(saved);
+      // Keep a resolved proposal at the cursor until the reviewer approves or moves on.
+      setPinnedId(action === "approve" ? "" : saved.id);
+      if (action !== "approve") setActiveId(saved.id);
+
+      if (action === "approve") {
+        const index = visible.findIndex((b) => b.id === block.id);
+        const other = [...visible.slice(index + 1), ...visible.slice(0, index)].find(
+          (b) => b.status !== "approved",
+        );
+        if (other) choose(other.id, true);
+        setMessage(
+          other ? "Segmento aprovado." : "Segmento aprovado. Chegaste ao fim desta seleção.",
+        );
+      } else
+        setMessage(
+          action === "apply_suggestion"
+            ? "Alteração aplicada ao rascunho."
+            : action === "reject_suggestion"
+              ? "A tua versão foi mantida."
+              : "Aviso dispensado.",
+        );
+    });
+  }
+  function start(kind: "translate" | "review" | "export", missingOnly = true) {
+    void writing(async () => {
+      await request(path + "/jobs", "POST", {
+        kind,
+        model,
+        format: format || doc?.format,
+        missing_only: kind === "translate" && missingOnly,
+      });
+      setMessage(
+        kind === "export"
+          ? "A preparar o ficheiro para descarregar."
+          : jobLabels[kind] + " em fila.",
+      );
+      await refresh();
+    });
+  }
+  const approve = () => {
+    if (
+      active &&
+      (active.status !== "approved" || !!drafts.draft(active.id)) &&
+      !proposal(active) &&
+      (drafts.draft(active.id)?.value ?? active.target).trim()
+    )
+      void decide(active, "approve");
+  };
+  const running = jobs.find((j) => j.status === "running" || j.status === "queued");
+  const failed = jobs.find(
+    (j, i) => j.status === "failed" && !jobs.slice(0, i).some((n) => n.kind === j.kind),
+  );
+  const ready = doc?.status === "ready";
+  useLayoutEffect(() => {
+    const toolbar = toolbarRef.current;
+    if (!toolbar || !ready) return;
+    const measure = () =>
+      toolbar.parentElement?.style.setProperty("--toolbar-height", toolbar.offsetHeight + "px");
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(toolbar);
+    return () => observer.disconnect();
+  }, [ready]);
+  const missing = progress.total - progress.translated;
+  const unapproved = progress.total - progress.approved;
+  const warnings = segments.filter((b) => b.qa?.some((q) => !q.dismissed)).length;
+  const activeSection = sections.filter((s) => s.index < activeNumber).at(-1)?.id;
+  const sidebar = (
+    <>
+      <NavItem icon="back" onClick={() => navigate(project.id)}>
+        Documentos
+      </NavItem>
+      <div className="nav-heading">Índice</div>
+      {sections.map((s) => (
+        <NavItem key={s.id} active={s.id === activeSection} onClick={() => openSection(s.id)}>
+          {s.title}
+        </NavItem>
+      ))}
+      <div className="nav-tools">
+        <NavItem icon="book" onClick={() => setPanel("glossary")}>
+          Glossário
+        </NavItem>
+        <NavItem icon="memory" onClick={() => setPanel("memory")}>
+          Memória
+        </NavItem>
+        <NavItem icon="history" onClick={() => setPanel("history")}>
+          Histórico
+        </NavItem>
+      </div>
+    </>
+  );
+  const filterOptions: [Filter, string, number][] = [
+    ["all", "Todos", progress.total],
+    ["missing", "Por traduzir", missing],
+    ["pending", "Por aprovar", unapproved],
+    ["suggestions", "Sugestões", progress.suggestions],
+    ["warnings", "Avisos", warnings],
+  ];
+  const formatValue = format || doc?.format || "docx";
+  const draftError = reader ? undefined : drafts.error;
+  const failedDraftId = draftError?.[0];
+  useEffect(() => {
+    if (failedDraftId) void refresh();
+  }, [failedDraftId, refresh]);
+  const issueBlock = segments.find((b) => b.id === draftError?.[0]);
+  const showProgress = doc?.mode === "review" || (!missing && progress.total > 0);
+  const currentCount = showProgress ? progress.approved : progress.translated;
+  const recentHistory = history.filter((h) => historyFilter === "all" || h.block_id === active?.id);
+  return (
+    <Shell sidebar={sidebar} user={user} home={() => navigate()} logout={logout}>
+      <div
+        className="document-workspace"
+        data-size={textSize}
+        onKeyDown={(e) => {
+          if (
+            !panel &&
+            !reader &&
+            (e.ctrlKey || e.metaKey) &&
+            e.key === "Enter" &&
+            !(e.target as HTMLElement).closest("form") &&
+            !e.nativeEvent.isComposing
+          ) {
+            e.preventDefault();
+            approve();
+          }
+        }}
+      >
+        {error && !panel && (
+          <Notice error onClose={() => setError("")}>
+            {error}
+          </Notice>
+        )}
+        {!doc ? (
+          <p className="empty" role="status">
+            A abrir documento…
+          </p>
+        ) : (
+          <>
+            <header className="page-head editor-head">
+              <div>
+                <button className="crumb" onClick={() => navigate(project.id)}>
+                  Projetos / {project.name} /{" "}
+                  {doc.mode === "review" || filter === "suggestions" ? "Revisão" : "Tradução"}
+                </button>
+                <h1>{doc.name}</h1>
+              </div>
+              <div className="actions">
+                <span className="save-state" role="status">
+                  <Icon
+                    name={
+                      reader ? "book" : draftError ? "warning" : drafts.pending ? "edit" : "check"
+                    }
+                  />
+                  {reader
+                    ? "Só leitura"
+                    : draftError
+                      ? "Falha ao guardar"
+                      : drafts.saving
+                        ? "A guardar…"
+                        : drafts.pending
+                          ? "Alterações por guardar"
+                          : "Guardado"}
+                </span>
+                <button className="button" onClick={() => setPanel("export")}>
+                  <Icon name="download" />
+                  {reader ? "Versões" : "Exportar"}
+                </button>
+              </div>
+            </header>
+            {draftError && issueBlock && (
+              <Notice error>
+                <strong>Rascunho do segmento {numbers.get(issueBlock.id)}</strong>
+                <p>{draftError[1].error}</p>
+                <small>Versão guardada</small>
+                <p className="preview-text">{issueBlock.target || "Segmento vazio"}</p>
+                <small>A tua edição</small>
+                <p className="preview-text">{draftError[1].value || "Segmento vazio"}</p>
+                <div className="actions">
+                  <button className="button" onClick={() => void drafts.retry(issueBlock)}>
+                    Guardar a minha edição
+                  </button>
+                  <button className="text-action" onClick={() => drafts.discard(issueBlock.id)}>
+                    Usar a versão guardada
+                  </button>
+                </div>
+              </Notice>
+            )}
+            {doc.status === "needs_confirmation" && (
+              <Notice>
+                <strong>Partes do documento exigem confirmação</strong>
+                <ul>
+                  {doc.warnings?.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+                {!reader && (
+                  <button
+                    className="button"
+                    onClick={() =>
+                      void writing(async () => {
+                        await request(path + "/confirm", "POST");
+                        await refresh();
+                      })
+                    }
+                  >
+                    Continuar com estas limitações
+                  </button>
+                )}
+              </Notice>
+            )}
+            {failed && (
+              <Notice error>
+                <strong>{jobLabels[failed.kind]} interrompida</strong>
+                <p>{failed.error}</p>
+                {failed.kind === "import" && !reader && (
+                  <button
+                    className="button"
+                    onClick={() => navigate(project.id, undefined, "new-document")}
+                  >
+                    Voltar à importação
+                  </button>
+                )}
+              </Notice>
+            )}
+            {running && (
+              <div className="job-strip" role="status">
+                <strong>{jobLabels[running.kind]}</strong>
+                <span>
+                  {running.status === "queued"
+                    ? "Em fila"
+                    : running.total
+                      ? running.progress + " de " + running.total
+                      : "A processar…"}
+                </span>
+                {running.total > 0 && (
+                  <Meter
+                    value={running.progress}
+                    total={running.total}
+                    label={jobLabels[running.kind]}
+                  />
+                )}{" "}
+                {!reader && running.kind !== "import" && (
+                  <button
+                    className="text-action"
+                    onClick={() =>
+                      void writing(async () => {
+                        await request("/api/jobs/" + running.id + "/cancel", "POST");
+                        await refresh();
+                      })
+                    }
+                  >
+                    Cancelar tarefa
+                  </button>
+                )}
+              </div>
+            )}
+            {ready && (
+              <>
+                <div ref={toolbarRef} className="editor-topbar">
+                  <div className="editor-toolbar">
+                    <div className="filters" aria-label="Filtrar segmentos">
+                      {filterOptions
+                        .filter(([key, , n]) => key === "all" || n > 0 || key === filter)
+                        .map(([key, title, n]) => (
+                          <button
+                            key={key}
+                            aria-pressed={filter === key}
+                            onClick={() => selectFilter(key)}
+                          >
+                            {title}
+                            {key !== "all" && <small> · {n}</small>}
+                          </button>
+                        ))}
+                    </div>
+                    <Search
+                      value={query}
+                      onChange={(q) => {
+                        setPinnedId("");
+                        setQuery(q);
+                      }}
+                      label="Pesquisar no documento"
+                    />
+                    <div className="progress-cell">
+                      <span>
+                        {currentCount} de {progress.total}{" "}
+                        {showProgress ? "aprovados" : "traduzidos"}
+                      </span>
+                      <Meter
+                        value={currentCount}
+                        total={progress.total}
+                        label="Progresso editorial"
+                      />
+                    </div>
+                  </div>
+                  <div className="editor-controls">
+                    {!reader && (
+                      <>
+                        {doc.mode === "translation" && missing > 0 && (
+                          <button
+                            className="button"
+                            disabled={!!running || locked}
+                            onClick={() => start("translate")}
+                          >
+                            Traduzir{" "}
+                            {missing === progress.total
+                              ? "documento"
+                              : "os " + missing + " em falta"}
+                          </button>
+                        )}
+                        {!missing && progress.total > 0 && (
+                          <button
+                            className="button"
+                            disabled={!!running || locked}
+                            onClick={() => start("review")}
+                          >
+                            {doc.mode === "review" ? "Rever documento" : "Rever tradução"}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    <button className="text-action" onClick={() => setPanel("options")}>
+                      Opções do editor
+                    </button>
+                  </div>
+                  <div className="segment-head" aria-hidden="true">
+                    <span />
+                    <span>Original · {language(project.source_lang)}</span>
+                    <span>Tradução · {language(project.target_lang)}</span>
+                  </div>
+                </div>
+                {pageSegments.map((b) => (
+                  <SegmentRow
+                    key={b.id + (active?.id === b.id ? ":active" : "")}
+                    b={b}
+                    selected={active?.id === b.id}
+                    num={numbers.get(b.id) || 0}
+                    value={reader ? b.target : (drafts.draft(b.id)?.value ?? b.target)}
+                    reader={reader}
+                    locked={locked}
+                    project={project}
+                    terms={terms}
+                    choose={(blockId) => choose(blockId, true)}
+                    edit={edit}
+                    decide={decide}
+                    showMemory={() => setPanel("memory")}
+                  />
+                ))}
+                {!visible.length && (
+                  <div className="empty">
+                    {segments.length
+                      ? "Nenhum segmento corresponde a esta seleção."
+                      : "O documento contém apenas elementos protegidos."}
+                    {segments.length > 0 && (
+                      <button
+                        className="text-action"
+                        onClick={() => {
+                          selectFilter("all");
+                          setQuery("");
+                        }}
+                      >
+                        Ver todos os segmentos
+                      </button>
+                    )}
+                  </div>
+                )}
+                {visible.length > pageSize && (
+                  <nav className="page-controls" aria-label="Paginação dos segmentos">
+                    <button
+                      className="button"
+                      disabled={!firstOnPage}
+                      onClick={() => choose(visible[firstOnPage - pageSize].id, true)}
+                    >
+                      Anteriores
+                    </button>
+                    <span>
+                      {firstOnPage + 1}–{Math.min(firstOnPage + pageSize, visible.length)} de{" "}
+                      {visible.length}
+                    </span>
+                    <button
+                      className="button"
+                      disabled={firstOnPage + pageSize >= visible.length}
+                      onClick={() => choose(visible[firstOnPage + pageSize].id, true)}
+                    >
+                      Seguintes
+                    </button>
+                  </nav>
+                )}
+                <footer className="editor-footer">
+                  <div>
+                    <span className="muted">
+                      {active ? "Segmento " + activeNumber + " de " + progress.total : ""}
+                    </span>
+                    <span role="status">{message}</span>
+                  </div>
+                  {!reader && active && (
+                    <button
+                      className="button primary"
+                      disabled={
+                        locked ||
+                        (active.status === "approved" && !drafts.draft(active.id)) ||
+                        !!proposal(active) ||
+                        !(drafts.draft(active.id)?.value ?? active.target).trim()
+                      }
+                      aria-keyshortcuts="Control+Enter Meta+Enter"
+                      onClick={approve}
+                    >
+                      Aprovar e avançar <kbd>⌘ / Ctrl ↵</kbd>
+                    </button>
+                  )}
+                </footer>
+              </>
+            )}
+          </>
+        )}
+      </div>
+      {panel && doc && (
+        <Modal
+          title={
+            {
+              export: reader ? "Versões disponíveis" : "Exportar documento",
+              history: "Histórico de alterações",
+              glossary: "Glossário do projeto",
+              memory: "Memória de tradução",
+              options: "Opções do editor",
+            }[panel]
+          }
+          onClose={() => setPanel(null)}
+        >
+          {error && (
+            <Notice error onClose={() => setError("")}>
+              {error}
+            </Notice>
+          )}
+          {panel === "export" && (
+            <ExportSheet
+              doc={doc}
+              project={project}
+              progress={progress}
+              reader={reader}
+              warnings={warnings}
+              versions={versions}
+              running={running}
+              failed={failed}
+              busy={locked || drafts.pending}
+              formatValue={formatValue}
+              setFormat={setFormat}
+              openFilter={(f) => {
+                setPanel(null);
+                selectFilter(f);
+              }}
+              onExport={() => start("export")}
+            />
+          )}
+          {panel === "history" && (
+            <>
+              <label className="stack-label">
+                Mostrar
+                <select
+                  value={historyFilter}
+                  onChange={(e) => setHistoryFilter(e.target.value as typeof historyFilter)}
+                >
+                  <option value="segment">Segmento {activeNumber || "atual"}</option>
+                  <option value="all">Todo o documento</option>
+                </select>
+              </label>
+              {recentHistory.map((h, i) => (
+                <article className="history-entry" key={i}>
+                  <strong>{changeLabels[h.action] || h.action}</strong>
+                  <small>
+                    Segmento {numbers.get(h.block_id) || h.block_id} ·{" "}
+                    {h.actor === user.Subject ? user.Name || user.Email : h.actor_label || h.actor}{" "}
+                    · {timeLabel(h.created)}
+                  </small>
+                  {h.before !== h.after && (
+                    <p className="prose">
+                      <Diff before={h.before} after={h.after} />
+                    </p>
+                  )}
+                </article>
+              ))}
+              {!recentHistory.length && (
+                <p className="empty">
+                  {historyLoaded ? "Ainda não há alterações nesta seleção." : "A abrir histórico…"}
+                </p>
+              )}
+            </>
+          )}
+          {panel === "glossary" && (
+            <>
+              <Search value={resourceQuery} onChange={setResourceQuery} label="Pesquisar termo" />
+              {terms
+                .filter((t) =>
+                  (t.source + " " + t.target)
+                    .toLocaleLowerCase()
+                    .includes(resourceQuery.toLocaleLowerCase()),
+                )
+                .map((t) => (
+                  <div className="reference-entry" key={t.id}>
+                    <b>{t.source}</b>
+                    <span>{t.target}</span>
+                    <small>{t.name}</small>
+                  </div>
+                ))}
+              {!terms.length && (
+                <p className="empty">
+                  Os glossários associados a este projeto ainda não têm termos.
+                </p>
+              )}
+            </>
+          )}
+          {panel === "memory" && (
+            <>
+              <p className="muted">Correspondências para o segmento {activeNumber || "atual"}</p>
+              {active?.memory?.map((m) => (
+                <div className="reference-entry" key={m.id}>
+                  <strong>{m.target}</strong>
+                  <small>{m.name}</small>
+                  {!reader && (
+                    <button
+                      className="text-action"
+                      onClick={() => {
+                        edit(active, m.target);
+
+                        setPanel(null);
+                      }}
+                    >
+                      Usar no rascunho
+                    </button>
+                  )}
+                </div>
+              ))}
+              {!active?.memory?.length && (
+                <p className="empty">Sem correspondências para este segmento.</p>
+              )}
+            </>
+          )}
+          {panel === "options" && (
+            <div className="stack">
+              <label>
+                Tamanho do texto
+                <select
+                  value={textSize}
+                  onChange={(e) => {
+                    setTextSize(e.target.value);
+                    storeValue(sizeKey, e.target.value);
+                  }}
+                >
+                  <option value="normal">Normal</option>
+                  <option value="large">Grande</option>
+                  <option value="larger">Muito grande</option>
+                </select>
+              </label>
+              {!reader && (
+                <label className="stack-label">
+                  Modelo para esta tarefa
+                  <input
+                    value={model}
+                    placeholder={project.model || "Padrão do servidor"}
+                    list="available-models"
+                    onChange={(e) => setModel(e.target.value)}
+                  />
+                  <datalist id="available-models">
+                    {models.map((m) => (
+                      <option key={m}>{m}</option>
+                    ))}
+                  </datalist>
+                </label>
+              )}
+              {!reader &&
+                doc.mode === "translation" &&
+                segments.some(
+                  (b) => b.target.trim() && b.status !== "approved" && b.status !== "edited",
+                ) && (
+                  <button
+                    className="button"
+                    disabled={locked || !!running || !ready}
+                    onClick={() => {
+                      setPanel(null);
+                      start("translate", false);
+                    }}
+                  >
+                    Voltar a traduzir rascunhos automáticos
+                  </button>
+                )}
+            </div>
+          )}
+        </Modal>
+      )}
+    </Shell>
+  );
+}

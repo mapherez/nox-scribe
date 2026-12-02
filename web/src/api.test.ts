@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { request } from "./api";
+import { request, readIfChanged } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -40,4 +40,19 @@ it("shows an API error instead of treating a failed request as success", async (
       ),
   );
   await expect(request("/api/documents/missing")).rejects.toThrow("document unavailable");
+});
+
+it("keeps polling validators in memory and accepts an unchanged document without a JSON payload", async () => {
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(new Response('{"id":"d"}', { headers: { ETag: '"1"' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const doc = await readIfChanged<{ id: string }>("/api/documents/d", "");
+  expect(doc?.value.id).toBe("d");
+  expect(await readIfChanged("/api/documents/d", doc!.etag)).toBeNull();
+  expect(fetchMock.mock.calls[1][1]).toMatchObject({
+    cache: "no-store",
+    headers: { "If-None-Match": '"1"' },
+  });
 });

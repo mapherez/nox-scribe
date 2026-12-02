@@ -227,13 +227,27 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
             warnings.append(
                 f"O parágrafo {path_id} contém hiperligação ou imagem; esses elementos ficarão no original."
             )
+        style = paragraph.find("w:pPr/w:pStyle", NS)
+        heading = paragraph.find("w:pPr/w:outlineLvl", NS)
+        is_heading = (heading is not None and heading.get(W + "val") != "9") or (
+            style is not None
+            and re.match(
+                r"(?:heading|t[ií]tulo)\s*[1-9]$", style.get(W + "val", ""), re.I
+            )
+            is not None
+        )
         blocks.append(
             {
                 "id": f"b{len(blocks)}",
                 "source": plain,
                 "target": "",
                 "status": "pending" if plain.strip() else "protected",
-                "meta": {"kind": "docx", "path": path_id, "rich_source": rich},
+                "meta": {
+                    "kind": "docx",
+                    "path": path_id,
+                    "rich_source": rich,
+                    "heading": is_heading,
+                },
             }
         )
     return blocks, warnings
@@ -249,23 +263,34 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     document = db.execute(
         "SELECT * FROM documents WHERE id=?", (item["document_id"],)
     ).fetchone()
+    if document["status"] != "importing":
+        return
     source, warnings = load_blocks(Path(document["source_file"]), document["format"])
     if document["mode"] == "review":
         target, target_warnings = load_blocks(
             Path(document["target_file"]), document["format"]
         )
         warnings.extend(target_warnings)
-        if len(source) != len(target) or any(
-            a["meta"]["kind"] != b["meta"]["kind"]
-            or (document["format"] == "docx" and a["meta"]["path"] != b["meta"]["path"])
-            or (
-                document["format"] == "md"
-                and a["meta"].get("prefix", "") != b["meta"].get("prefix", "")
-            )
-            for a, b in zip(source, target)
-        ):
+        mismatch = next(
+            (
+                index
+                for index, (a, b) in enumerate(zip(source, target), start=1)
+                if a["meta"]["kind"] != b["meta"]["kind"]
+                or (
+                    document["format"] == "docx"
+                    and a["meta"]["path"] != b["meta"]["path"]
+                )
+                or (
+                    document["format"] == "md"
+                    and a["meta"].get("prefix", "") != b["meta"].get("prefix", "")
+                )
+            ),
+            None,
+        )
+        if mismatch is not None or len(source) != len(target):
+            position = mismatch or min(len(source), len(target)) + 1
             raise ValueError(
-                "O original e a tradução têm estruturas diferentes. Corrige os parágrafos e tabelas e importa novamente."
+                f"O original e a tradução têm estruturas diferentes a partir do bloco {position}. Verifica os parágrafos e as tabelas junto desse ponto."
             )
         for a, b in zip(source, target):
             a["target"] = (
@@ -273,20 +298,42 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 if document["format"] == "docx"
                 else b["source"]
             )
-            a["status"] = "pending" if a["source"].strip() else "protected"
+            a["status"] = "pending" if editable_block(a) else "protected"
             if document["format"] == "docx":
                 a["meta"]["rich_target"] = b["meta"].get("rich_source", "")
     if not any(b["source"].strip() for b in source):
         raise ValueError("O documento não contém texto processável.")
     status = "needs_confirmation" if warnings else "ready"
-    db.execute(
-        "UPDATE documents SET blocks=?,warnings=?,status=? WHERE id=?",
-        (
-            json.dumps(source, ensure_ascii=False),
-            json.dumps(warnings, ensure_ascii=False),
-            status,
-            document["id"],
-        ),
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if (
+            db.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND status='running'", (item["id"],)
+            ).fetchone()
+            is None
+        ):
+            return
+        db.execute(
+            "UPDATE documents SET blocks=?,warnings=?,status=? WHERE id=?",
+            (
+                json.dumps(source, ensure_ascii=False),
+                json.dumps(warnings, ensure_ascii=False),
+                status,
+                document["id"],
+            ),
+        )
+        if status == "ready":
+            db.execute(
+                "UPDATE jobs SET status='queued',updated=? WHERE document_id=? AND status='waiting_import'",
+                (int(time.time()), document["id"]),
+            )
+
+
+def editable_block(block: dict) -> bool:
+    return (
+        bool(block["source"].strip())
+        and block.get("status") != "protected"
+        and block.get("meta", {}).get("kind") not in {"code", "separator"}
     )
 
 
@@ -558,6 +605,7 @@ def save_block(
         current is None
         or current.get("target", "") != original.get("target", "")
         or current.get("status") != original.get("status")
+        or current.get("suggestion") != original.get("suggestion")
     ):
         if (
             current is not None
@@ -568,6 +616,13 @@ def save_block(
                 "O segmento foi editado durante a tradução e continua vazio. Repete a tarefa."
             )
         return False
+    if "qa" in patch:
+        dismissed = {
+            (q["type"], q["message"]): q
+            for q in current.get("qa", [])
+            if q.get("dismissed")
+        }
+        patch["qa"] = [dismissed.get((q["type"], q["message"]), q) for q in patch["qa"]]
     current.update(patch)
     db.execute(
         "UPDATE documents SET blocks=? WHERE id=?",
@@ -587,15 +642,30 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         raise ValueError("Document is not ready")
     terms = relevant_terms(db, item["project_id"])
     blocks = json.loads(document["blocks"])
+    translating = item["kind"] == "translate"
+    missing_only = json.loads(item["options"] or "{}").get("missing_only", False)
+    segments = [(i, block) for i, block in enumerate(blocks) if editable_block(block)]
+    work = [
+        (number, index, block)
+        for number, (index, block) in enumerate(segments, start=1)
+        if not (
+            block.get("target", "").strip()
+            and (
+                block.get("status") == "approved"
+                or (translating and (missing_only or block.get("status") == "edited"))
+            )
+        )
+    ]
     snapshot = {
+        "missing_only": missing_only,
         "project": dict(project),
         "terms": terms,
         "blocks": blocks,
         "model": item["model"],
     }
     db.execute(
-        "UPDATE jobs SET options=?,total=? WHERE id=?",
-        (json.dumps(snapshot, ensure_ascii=False), len(blocks), item["id"]),
+        "UPDATE jobs SET options=?,progress=0,total=? WHERE id=?",
+        (json.dumps(snapshot, ensure_ascii=False), len(work), item["id"]),
     )
 
     def cancelled():
@@ -606,22 +676,12 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             is None
         )
 
-    translating = item["kind"] == "translate"
-    for index, block in enumerate(blocks):
+    for completed, (number, index, block) in enumerate(work, start=1):
         if cancelled():
             return
         source = block["source"]
         target = block.get("target", "")
         status = block.get("status")
-        keep_target = bool(target.strip()) and (
-            status == "approved" or (translating and status == "edited")
-        )
-        if status == "protected" or keep_target or not source.strip():
-            db.execute(
-                "UPDATE jobs SET progress=?,updated=? WHERE id=? AND status='running'",
-                (index + 1, int(time.time()), item["id"]),
-            )
-            continue
         context = {
             "type": project["kind"],
             "project_context": project["context"],
@@ -654,7 +714,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 )
             except (ValueError, OSError, RuntimeError) as error:
                 raise ValueError(
-                    f"Segmento {index + 1}/{len(blocks)}: {error}"
+                    f"Segmento {number}/{len(segments)}: {error}"
                 ) from error
             if prefix:
                 output = prefix + output.lstrip()
@@ -676,6 +736,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             patch = {
                 "target": output,
                 "status": "draft",
+                "suggestion": None,
                 "qa": issues,
                 "memory": memory_matches(
                     db,
@@ -715,6 +776,8 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 if issue
                 else None
             )
+            if suggestion is not None:
+                suggestion["base_target"] = target
             patch = {
                 "suggestion": suggestion,
                 "status": "edited"
@@ -744,7 +807,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 )
             db.execute(
                 "UPDATE jobs SET progress=?,updated=? WHERE id=?",
-                (index + 1, int(time.time()), item["id"]),
+                (completed, int(time.time()), item["id"]),
             )
 
 
@@ -862,6 +925,8 @@ def export_docx(source: Path, blocks: list[dict], destination: Path) -> None:
 
 
 def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
+    if db.execute("SELECT 1 FROM exports WHERE id=?", (item["id"],)).fetchone():
+        return
     document = db.execute(
         "SELECT * FROM documents WHERE id=?", (item["document_id"],)
     ).fetchone()
@@ -877,43 +942,66 @@ def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         )
     options = json.loads(item["options"])
     fmt = options.get("format")
-    destination = DATA_DIR / "files" / f"{uuid.uuid4().hex}.export.{fmt}"
-    if fmt == "docx":
-        if document["format"] == "docx":
-            export_docx(
-                Path(
-                    document["target_file"]
-                    if document["mode"] == "review"
-                    else document["source_file"]
-                ),
-                blocks,
-                destination,
-            )
-        else:
-            minimal_docx(blocks, destination)
-    elif fmt in {"txt", "md"}:
-        if document["format"] == "docx":
-            values = []
-            for block in blocks:
-                value = block.get("target", "")
-                if not value.strip():
-                    continue
-                if fmt == "md":
-                    value = re.sub(r"</?b>", "**", value)
-                    value = re.sub(r"</?i>", "*", value)
-                else:
-                    value = re.sub(r"</?[bi]>", "", value)
-                values.append(value)
-            rendered = "\n\n".join(values)
-        else:
-            rendered = "".join(block.get("target", "") for block in blocks)
-        destination.write_text(rendered, encoding="utf-8")
-    else:
-        raise ValueError("Unsupported export format")
-    db.execute(
-        "INSERT INTO exports(id,document_id,format,path,created) VALUES(?,?,?,?,?)",
-        (uuid.uuid4().hex, document["id"], fmt, str(destination), int(time.time())),
+    if fmt not in {"docx", "txt", "md"}:
+        raise ValueError("Formato de exportação inválido.")
+    lang = db.execute(
+        "SELECT target_lang FROM projects WHERE id=?", (document["project_id"],)
+    ).fetchone()[0]
+
+    def filename_part(text):
+        return re.sub(r"[^\w-]+", "-", text, flags=re.UNICODE).strip("-") or "Documento"
+
+    draft = any(editable_block(b) and b.get("status") != "approved" for b in blocks)
+    # Bound Unicode names by bytes to respect filesystem filename limits.
+    stem = (
+        filename_part(document["name"]).encode("utf-8")[:155].decode("utf-8", "ignore")
     )
+    language = filename_part(lang).encode("utf-8")[:40].decode("utf-8", "ignore")
+    filename = f"{stem}_{language}{'_rascunho' if draft else ''}.{fmt}"
+    directory = DATA_DIR / "files" / uuid.uuid4().hex
+    directory.mkdir(mode=0o700)
+    destination = directory / filename
+    try:
+        if fmt == "docx":
+            if document["format"] == "docx":
+                export_docx(
+                    Path(
+                        document["target_file"]
+                        if document["mode"] == "review"
+                        else document["source_file"]
+                    ),
+                    blocks,
+                    destination,
+                )
+            else:
+                minimal_docx(blocks, destination)
+        elif fmt in {"txt", "md"}:
+            if document["format"] == "docx":
+                values = []
+                for block in blocks:
+                    value = block.get("target", "")
+                    if not value.strip():
+                        continue
+                    if fmt == "md":
+                        value = re.sub(r"</?b>", "**", value)
+                        value = re.sub(r"</?i>", "*", value)
+                    else:
+                        value = re.sub(r"</?[bi]>", "", value)
+                    values.append(value)
+                rendered = "\n\n".join(values)
+            else:
+                rendered = "".join(block.get("target", "") for block in blocks)
+            destination.write_text(rendered, encoding="utf-8")
+        else:
+            raise ValueError("Unsupported export format")
+        db.execute(
+            "INSERT INTO exports(id,document_id,format,path,created) VALUES(?,?,?,?,?)",
+            (item["id"], document["id"], fmt, str(destination), int(time.time())),
+        )
+    except Exception:
+        destination.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
 
 
 def claim(db: sqlite3.Connection):
@@ -953,6 +1041,10 @@ def run_once(db: sqlite3.Connection) -> bool:
         )
     except Exception as error:
         if item["kind"] == "import":
+            db.execute(
+                "UPDATE jobs SET status='cancelled' WHERE document_id=? AND status='waiting_import'",
+                (item["document_id"],),
+            )
             db.execute(
                 "UPDATE documents SET status='import_error' WHERE id=?",
                 (item["document_id"],),

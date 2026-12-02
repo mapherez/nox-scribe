@@ -131,7 +131,7 @@ class WorkerTests(unittest.TestCase):
         job = self.db.execute(
             "SELECT status,progress,error FROM jobs WHERE id='j2'"
         ).fetchone()
-        self.assertEqual((job["status"], job["progress"]), ("done", 3), job["error"])
+        self.assertEqual((job["status"], job["progress"]), ("done", 2), job["error"])
         self.assertEqual(len(requests), 2)
         self.assertNotIn("response_format", requests[0])
         self.assertIn("pt-PT", requests[0]["messages"][0]["content"])
@@ -173,6 +173,42 @@ class WorkerTests(unittest.TestCase):
             self.db.execute("SELECT path FROM exports").fetchone()[0]
         ).read_text()
         self.assertEqual(exported, "Olá {name}. 42\n\nSegundo parágrafo.")
+
+    def test_combined_import_translates_only_missing_segments_and_names_the_export(
+        self,
+    ):
+        self.add_document(source="One.\n\nTwo.")
+        self.db.execute(
+            "INSERT INTO jobs VALUES('next','p','d','translate','waiting_import',0,0,'','mock','{\"missing_only\":true}',2,2)"
+        )
+        self.assertTrue(worker.run_once(self.db))
+        self.assertEqual(
+            self.db.execute("SELECT status FROM jobs WHERE id='next'").fetchone()[0],
+            "queued",
+        )
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        blocks[0].update(target="Um.", status="draft")
+        self.db.execute("UPDATE documents SET blocks=?", (json.dumps(blocks),))
+        self.http.side_effect = [openai_reply("Dois.")]
+        self.assertTrue(worker.run_once(self.db))
+        self.assertEqual(self.http.call_count, 1)
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT status,progress,total FROM jobs WHERE id='next'"
+                ).fetchone()
+            ),
+            ("done", 1, 1),
+        )
+        self.db.execute(
+            "INSERT INTO jobs VALUES('export','p','d','export','queued',0,0,'','','{\"format\":\"txt\"}',3,3)"
+        )
+        self.assertTrue(worker.run_once(self.db))
+        download = Path(self.db.execute("SELECT path FROM exports").fetchone()[0])
+        self.assertEqual(download.name, "Sample_pt-PT_rascunho.txt")
+        self.assertEqual(download.read_text(), "Um.\n\nDois.")
 
     def test_review_rejects_mismatched_structure(self):
         self.add_document(mode="review", target="Um único parágrafo.")
@@ -231,7 +267,7 @@ class WorkerTests(unittest.TestCase):
         worker.run_once(self.db)
         job = self.db.execute("SELECT status,error FROM jobs WHERE id='j2'").fetchone()
         self.assertEqual(job["status"], "failed")
-        self.assertIn("Segmento 3/3", job["error"])
+        self.assertIn("Segmento 2/2", job["error"])
         self.assertIn("Request aborted", job["error"])
         blocks = json.loads(
             self.db.execute("SELECT blocks FROM documents").fetchone()[0]

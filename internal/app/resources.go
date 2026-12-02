@@ -269,27 +269,27 @@ func (s *server) projectResources(w http.ResponseWriter, r *http.Request, p prin
 	if !s.requireProject(w, p, id, false) {
 		return
 	}
-	glossaries := []string{}
-	memories := []string{}
-	rows, _ := s.db.Query("SELECT glossary_id FROM project_glossaries WHERE project_id=?", id)
-	if rows != nil {
-		for rows.Next() {
-			var value string
-			if rows.Scan(&value) == nil {
-				glossaries = append(glossaries, value)
-			}
-		}
-		rows.Close()
+	rows, err := s.db.Query(`SELECT 'glossaries',g.id,g.name FROM glossaries g JOIN project_glossaries a ON a.glossary_id=g.id WHERE a.project_id=?
+	 UNION ALL SELECT 'memories',m.id,m.name FROM memories m JOIN project_memories a ON a.memory_id=m.id WHERE a.project_id=? ORDER BY 3`, id, id)
+	if err != nil {
+		dbError(w, err)
+		return
 	}
-	rows, _ = s.db.Query("SELECT memory_id FROM project_memories WHERE project_id=?", id)
-	if rows != nil {
-		for rows.Next() {
-			var value string
-			if rows.Scan(&value) == nil {
-				memories = append(memories, value)
-			}
+	defer rows.Close()
+	ids := map[string][]string{"glossaries": {}, "memories": {}}
+	names := map[string][]map[string]string{"glossaries": {}, "memories": {}}
+	for rows.Next() {
+		var kind, resource, name string
+		if err = rows.Scan(&kind, &resource, &name); err != nil {
+			dbError(w, err)
+			return
 		}
-		rows.Close()
+		ids[kind] = append(ids[kind], resource)
+		names[kind] = append(names[kind], map[string]string{"id": resource, "name": name})
 	}
-	writeJSON(w, 200, map[string]any{"glossaries": glossaries, "memories": memories})
+	if err = rows.Err(); err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"glossaries": ids["glossaries"], "memories": ids["memories"], "names": names})
 }

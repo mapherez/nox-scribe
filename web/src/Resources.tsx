@@ -1,0 +1,350 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { request } from "./api";
+import { Icon, Modal, Notice, Search } from "./ui";
+import { language, type Named, type Term, type Project } from "./workspace";
+type Example = { document: string; number: number; source: string; target: string };
+type Entry = Term & { source_lang?: string; target_lang?: string };
+export function Resources({
+  setError,
+  projects,
+}: {
+  setError: (s: string) => void;
+  projects: Project[];
+}) {
+  const [kind, setKind] = useState<"glossaries" | "memories">("glossaries");
+  const [catalog, setCatalog] = useState<Named[]>([]);
+  const [id, setId] = useState("");
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [query, setQuery] = useState("");
+  const [selectedTerm, setSelectedTerm] = useState("");
+  const [example, setExample] = useState<Example | null>(null);
+  const [dialog, setDialog] = useState<"collection" | "term" | null>(null);
+  const [rule, setRule] = useState("translate");
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [issue, setIssue] = useState("");
+  const glossary = kind === "glossaries";
+  const current = catalog.find((c) => c.id === id);
+  const project = projects.find((p) => "project-" + p.id === id);
+  useEffect(() => {
+    let alive = true;
+    request<Named[]>("/api/" + kind)
+      .then((items) => {
+        if (alive) {
+          setCatalog(items);
+          setId((old) => (items.some((i) => i.id === old) ? old : items[0]?.id || ""));
+        }
+      })
+      .catch((e) => {
+        if (alive) setError(e.message);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [kind, revision]);
+  const serverQuery = glossary ? "" : query;
+  useEffect(() => {
+    let alive = true;
+    setLoaded(false);
+    setEntries([]);
+    if (!id) {
+      setLoaded(true);
+      return;
+    }
+    const path =
+      "/api/" +
+      kind +
+      "/" +
+      id +
+      (glossary ? "/terms" : "/entries?q=" + encodeURIComponent(serverQuery));
+    request<Entry[]>(path)
+      .then((items) => {
+        if (alive) {
+          setEntries(items);
+          setLoaded(true);
+        }
+      })
+      .catch((e) => {
+        if (alive) {
+          setLoaded(true);
+          setError(e.message);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [id, kind, glossary, serverQuery, revision]);
+  function switchKind(k: typeof kind) {
+    if (k === kind) return;
+    setKind(k);
+    setId("");
+    setCatalog([]);
+    setQuery("");
+  }
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setIssue("");
+    const form = new FormData(e.currentTarget);
+    try {
+      if (dialog === "collection") {
+        const item = await request<Named>("/api/" + kind, "POST", { name: form.get("name") });
+        setId(item.id);
+      } else {
+        const alternatives = form.get("alternatives");
+        await request("/api/glossaries/" + id + "/terms", "POST", {
+          source: form.get("source"),
+          target: form.get("target") || "",
+          mode: rule,
+          alternatives: (typeof alternatives === "string" ? alternatives : "")
+            .split(",")
+            .map((x) => x.trim())
+            .filter(Boolean),
+        });
+      }
+      setDialog(null);
+      setRevision((x) => x + 1);
+    } catch (err) {
+      setIssue((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const filtered = glossary
+    ? entries.filter((e) =>
+        (e.source + " " + e.target).toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+      )
+    : entries;
+  const termId = glossary
+    ? (filtered.find((e) => e.id === selectedTerm) || filtered[0])?.id
+    : undefined;
+  useEffect(() => {
+    let live = true;
+    setExample(null);
+    if (termId && id)
+      request<Example | undefined>("/api/glossaries/" + id + "/terms/" + termId + "/example")
+        .then((x) => {
+          if (live) setExample(x || null);
+        })
+        .catch((e) => {
+          if (live) setError(e.message);
+        });
+    return () => {
+      live = false;
+    };
+  }, [termId, id]);
+  const open = (d: typeof dialog) => {
+    setIssue("");
+    setRule("translate");
+    setDialog(d);
+  };
+  return (
+    <>
+      <header className="page-head">
+        <h1>Recursos linguísticos</h1>
+        <button className="button" onClick={() => open("collection")}>
+          <Icon name="plus" />
+          {glossary ? "Novo glossário" : "Nova memória"}
+        </button>
+      </header>
+      <nav className="tabs" aria-label="Tipo de recurso">
+        <button
+          aria-current={glossary ? "page" : undefined}
+          onClick={() => switchKind("glossaries")}
+        >
+          Glossários
+        </button>
+        <button
+          aria-current={!glossary ? "page" : undefined}
+          onClick={() => switchKind("memories")}
+        >
+          Memórias de tradução
+        </button>
+      </nav>
+      {!!catalog.length && (
+        <div className="collection-bar">
+          <label>
+            {glossary ? "Glossário" : "Memória"}
+            <select
+              value={id}
+              onChange={(e) => {
+                setId(e.target.value);
+                setQuery("");
+              }}
+            >
+              {catalog.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      )}
+      {current && (
+        <>
+          <div className="section-head">
+            <h2>{current.name}</h2>
+            <div className="actions">
+              <Search
+                value={query}
+                onChange={setQuery}
+                label={glossary ? "Pesquisar termo" : "Pesquisar traduções"}
+              />
+              {glossary && (
+                <button className="button primary" onClick={() => open("term")}>
+                  Adicionar termo
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Original{project && " · " + language(project.source_lang)}</th>
+                  <th>Tradução{project && " · " + language(project.target_lang)}</th>
+                  <th>{glossary ? "Regra" : "Línguas"}</th>
+                  {glossary && (
+                    <th>
+                      <span className="sr-only">Ações</span>
+                    </th>
+                  )}
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((e) => (
+                  <tr key={e.id} className={termId === e.id ? "selected-term" : undefined}>
+                    <td>
+                      {glossary ? (
+                        <button
+                          aria-pressed={termId === e.id}
+                          className="term-select"
+                          onClick={() => setSelectedTerm(e.id)}
+                        >
+                          {e.source}
+                        </button>
+                      ) : (
+                        e.source
+                      )}
+                    </td>
+                    <td>{e.target}</td>
+                    <td className="meta">
+                      {glossary
+                        ? e.mode === "preserve"
+                          ? "Manter original"
+                          : "Tradução preferida"
+                        : e.source_lang && e.target_lang
+                          ? language(e.source_lang) + " → " + language(e.target_lang)
+                          : ""}
+                      {!!e.alternatives?.length && (
+                        <small>Alternativas: {e.alternatives.join(", ")}</small>
+                      )}
+                    </td>
+                    {glossary && (
+                      <td>
+                        <button
+                          className="text-action"
+                          aria-label={"Remover " + e.source}
+                          onClick={async () => {
+                            try {
+                              await request("/api/glossaries/" + id + "/terms/" + e.id, "DELETE");
+                              setRevision((x) => x + 1);
+                            } catch (err) {
+                              setError((err as Error).message);
+                            }
+                          }}
+                        >
+                          Remover
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {glossary && example && (
+            <section className="example">
+              <h3>Exemplo no documento</h3>
+              <div className="grid two">
+                <p className="prose">{example.source}</p>
+                <p className="prose">{example.target}</p>
+              </div>
+              <small>
+                {example.document} · Segmento {example.number}
+              </small>
+            </section>
+          )}
+          {!filtered.length && (
+            <p className="empty">
+              {!loaded
+                ? "A abrir…"
+                : query
+                  ? "Sem resultados para esta pesquisa."
+                  : glossary
+                    ? "Este glossário ainda não tem termos."
+                    : "Promove traduções aprovadas nos recursos do projeto para preencher esta memória."}
+            </p>
+          )}
+        </>
+      )}
+      {!current && !catalog.length && (
+        <p className="empty">
+          {glossary
+            ? "Cria um glossário para reunir a tua terminologia."
+            : "Cria uma memória para reutilizar traduções aprovadas entre projetos."}
+        </p>
+      )}
+      {dialog && (
+        <Modal
+          title={
+            dialog === "term" ? "Adicionar termo" : glossary ? "Novo glossário" : "Nova memória"
+          }
+          onClose={() => setDialog(null)}
+        >
+          <form className="stack" onSubmit={submit}>
+            {dialog === "collection" ? (
+              <label>
+                Nome
+                <input name="name" required autoFocus />
+              </label>
+            ) : (
+              <>
+                <label>
+                  Expressão original
+                  <input name="source" required autoFocus />
+                </label>
+                <label>
+                  Regra
+                  <select value={rule} onChange={(e) => setRule(e.target.value)}>
+                    <option value="translate">Tradução preferida</option>
+                    <option value="preserve">Manter original</option>
+                  </select>
+                </label>
+                {rule === "translate" && (
+                  <>
+                    <label>
+                      Tradução preferida
+                      <input name="target" required />
+                    </label>
+                    <label>
+                      Alternativas admitidas, separadas por vírgulas
+                      <input name="alternatives" />
+                    </label>
+                  </>
+                )}
+              </>
+            )}
+            {issue && <Notice error>{issue}</Notice>}
+            <button disabled={busy} className="button primary">
+              {dialog === "term" ? "Adicionar termo" : "Criar"}
+            </button>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}

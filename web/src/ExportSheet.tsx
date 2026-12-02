@@ -1,0 +1,125 @@
+import { Icon, Notice } from "./ui";
+import {
+  formatName,
+  exportName,
+  timeLabel,
+  type Doc,
+  type Project,
+  type Progress,
+  type Job,
+  type Version,
+} from "./workspace";
+export function ExportSheet({
+  doc,
+  project,
+  progress,
+  reader,
+  warnings,
+  versions,
+  running,
+  failed,
+  busy,
+  formatValue,
+  setFormat,
+  openFilter,
+  onExport,
+}: {
+  doc: Doc;
+  project: Project;
+  progress: Progress;
+  reader: boolean;
+  warnings: number;
+  versions: Version[];
+  running?: Job;
+  failed?: Job;
+  busy: boolean;
+  formatValue: string;
+  setFormat: (value: string) => void;
+  openFilter: (filter: "missing" | "pending" | "suggestions" | "warnings") => void;
+  onExport: () => void;
+}) {
+  const missing = progress.total - progress.translated,
+    unapproved = progress.total - progress.approved;
+  return (
+    <div className="stack">
+      <h3>{doc.name}</h3>
+      {!reader && (
+        <>
+          <div className="export-checks">
+            <p>
+              {progress.translated} de {progress.total} segmentos traduzidos
+            </p>
+            <p>
+              {progress.approved} de {progress.total} segmentos aprovados
+            </p>
+            {!!unapproved && (
+              <button
+                className="text-action"
+                onClick={() => {
+                  openFilter(missing ? "missing" : "pending");
+                }}
+              >
+                {missing ? missing + " por traduzir" : unapproved + " por aprovar"} · Abrir
+                segmentos
+              </button>
+            )}
+            {!!progress.suggestions && (
+              <button
+                className="text-action"
+                onClick={() => {
+                  openFilter("suggestions");
+                }}
+              >
+                {progress.suggestions} sugestões por decidir
+              </button>
+            )}
+            {!!warnings && (
+              <button
+                className="text-action"
+                onClick={() => {
+                  openFilter("warnings");
+                }}
+              >
+                {warnings} segmentos com avisos
+              </button>
+            )}
+          </div>
+          <label>
+            Formato
+            <select value={formatValue} onChange={(e) => setFormat(e.target.value)}>
+              {["docx", "md", "txt"].map((f) => (
+                <option key={f} value={f}>
+                  {formatName(f)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Nome do ficheiro
+            <output>{exportName(doc, project.target_lang, formatValue, !!unapproved)}</output>
+          </label>
+          <button
+            className="button primary"
+            disabled={doc.status !== "ready" || !!missing || busy || running?.kind === "export"}
+            onClick={onExport}
+          >
+            {unapproved ? "Exportar rascunho" : "Exportar documento"}
+          </button>
+          {running?.kind === "export" && <p role="status">A preparar o ficheiro…</p>}
+          {failed?.kind === "export" && <Notice error>{failed.error}</Notice>}
+        </>
+      )}
+      <h3>Ficheiros disponíveis</h3>
+      {versions.map((v) => (
+        <a className="download" key={v.id} href={"/api/exports/" + v.id}>
+          <Icon name="download" />
+          <span>
+            {v.filename}
+            <small>{timeLabel(v.created)}</small>
+          </span>
+        </a>
+      ))}
+      {!versions.length && <p className="muted">Ainda não há exportações deste documento.</p>}
+    </div>
+  );
+}

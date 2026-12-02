@@ -1,0 +1,248 @@
+export type User = {
+  Subject: string;
+  Email: string;
+  Name: string;
+  Owner: boolean;
+  RenewLogin: boolean;
+};
+export type Project = {
+  id: string;
+  name: string;
+  kind: string;
+  context: string;
+  tone: string;
+  audience: string;
+  source_lang: string;
+  target_lang: string;
+  model: string;
+  role: string;
+};
+export type Named = { id: string; name: string };
+export type Term = {
+  id: string;
+  source: string;
+  target: string;
+  mode: string;
+  name?: string;
+  alternatives?: string[];
+};
+export type QA = { type: string; message: string; dismissed?: boolean; reason?: string };
+export type Block = {
+  id: string;
+  source: string;
+  target: string;
+  status: string;
+  suggestion?: {
+    category: string;
+    severity: string;
+    explanation: string;
+    proposed: string;
+    base_target?: string;
+  } | null;
+  qa?: QA[];
+  memory?: { id: string; target: string; name: string; origin_document: string }[];
+  meta?: { kind?: string; heading?: boolean; prefix?: string; rich_source?: string };
+};
+export type Progress = { total: number; translated: number; approved: number; suggestions: number };
+export type Doc = {
+  id: string;
+  project_id: string;
+  name: string;
+  format: string;
+  mode: string;
+  status: string;
+  blocks?: Block[];
+  warnings?: string[];
+  progress?: Progress;
+};
+export type Job = {
+  id: string;
+  kind: string;
+  status: string;
+  progress: number;
+  total: number;
+  error: string;
+  model: string;
+};
+export type Version = { id: string; format: string; created: number; filename: string };
+export type Change = {
+  block_id: string;
+  actor: string;
+  actor_label?: string;
+  action: string;
+  before: string;
+  after: string;
+  created: number;
+};
+export type Navigate = (project?: string, doc?: string, page?: string) => void;
+export const emptyProgress: Progress = { total: 0, translated: 0, approved: 0, suggestions: 0 };
+export const profileKinds: Record<string, string> = {
+  general: "Geral",
+  literary: "Literária",
+  marketing: "Marketing",
+  scientific: "Científica",
+  technical: "Técnica",
+};
+const langNames = new Intl.DisplayNames(["pt-PT"], {
+  type: "language",
+  languageDisplay: "standard",
+  fallback: "none",
+});
+export function language(code: string) {
+  try {
+    const name = langNames.of(code) || code;
+    return name.charAt(0).toLocaleUpperCase("pt-PT") + name.slice(1);
+  } catch {
+    return code;
+  }
+}
+export function formatName(format: string) {
+  return format === "md" ? "Markdown" : format.toUpperCase();
+}
+export function editable(b: Block) {
+  return (
+    !!b.source.trim() &&
+    b.status !== "protected" &&
+    b.meta?.kind !== "separator" &&
+    b.meta?.kind !== "code"
+  );
+}
+export function proposal(b: Block) {
+  return b.status !== "approved" &&
+    b.status !== "rejected" &&
+    typeof b.suggestion?.proposed === "string" &&
+    b.suggestion.proposed.trim()
+    ? b.suggestion
+    : null;
+}
+export function counts(blocks: Block[]): Progress {
+  const result = { ...emptyProgress };
+  for (const b of blocks) {
+    if (!editable(b)) continue;
+    result.total++;
+    if (b.target.trim()) result.translated++;
+    if (b.status === "approved" && b.target.trim()) result.approved++;
+    if (proposal(b)) result.suggestions++;
+  }
+  return result;
+}
+export function docState(d: Doc, p = d.progress || emptyProgress) {
+  if (d.status === "importing") return "A importar";
+  if (d.status === "needs_confirmation") return "Confirmar importação";
+  if (d.status === "import_error") return "Falha na importação";
+  if (p.total && p.approved === p.total) return "Aprovado";
+  if (d.mode === "review" || p.suggestions > 0) return "Em revisão";
+  if (p.total && p.translated === p.total) return "Por aprovar";
+  return "Em tradução";
+}
+export function readStored<T>(key: string, session = false): T | null {
+  try {
+    return JSON.parse((session ? sessionStorage : localStorage).getItem(key) || "null") as T | null;
+  } catch {
+    return null;
+  }
+}
+export function storeValue(key: string, value: unknown, session = false) {
+  try {
+    const storage = session ? sessionStorage : localStorage;
+    if (value == null) storage.removeItem(key);
+    else storage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* Storage is optional when unavailable in private browsing. */
+  }
+}
+export type Position = { project: string; doc: string; block: string; number: number };
+export const positionKey = (user: string, doc = "") =>
+  "scribe:position:" + encodeURIComponent(user) + ":" + doc;
+export const timeLabel = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" });
+export type Part = { type: "same" | "add" | "remove"; text: string };
+export function wordDiff(before: string, after: string): Part[] {
+  const tokens = (value: string) => value.match(/[\p{L}\p{M}\p{N}]+|\s+|[^\s]/gu) || [];
+  const a = tokens(before),
+    b = tokens(after),
+    parts: Part[] = [];
+  const emit = (type: Part["type"], text: string) => {
+    if (!text) return;
+    const last = parts.at(-1);
+    if (last?.type === type) last.text += text;
+    else parts.push({ type, text });
+  };
+  let start = 0,
+    ae = a.length,
+    be = b.length;
+  while (start < ae && start < be && a[start] === b[start]) start++;
+  while (ae > start && be > start && a[ae - 1] === b[be - 1]) {
+    ae--;
+    be--;
+  }
+  emit("same", a.slice(0, start).join(""));
+  const n = ae - start,
+    m = be - start;
+  if (!n || !m || n * m > 100000) {
+    emit("remove", a.slice(start, ae).join(""));
+    emit("add", b.slice(start, be).join(""));
+  } else {
+    const rows = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--)
+      for (let j = m - 1; j >= 0; j--)
+        rows[i][j] =
+          a[start + i] === b[start + j]
+            ? 1 + rows[i + 1][j + 1]
+            : Math.max(rows[i + 1][j], rows[i][j + 1]);
+    let i = 0,
+      j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && a[start + i] === b[start + j]) {
+        emit("same", a[start + i]);
+        i++;
+        j++;
+      } else if (i < n && (j === m || rows[i + 1][j] >= rows[i][j + 1])) {
+        emit("remove", a[start + i++]);
+      } else emit("add", b[start + j++]);
+    }
+  }
+  emit("same", a.slice(ae).join(""));
+  return parts;
+}
+export function outline(segments: Block[]) {
+  const headings = segments.flatMap((b, i) =>
+    b.meta?.heading || /^#{1,6}\s/.test(b.meta?.prefix || "")
+      ? [{ id: b.id, title: b.source.replace(/^#{1,6}\s+/, "").trim(), index: i }]
+      : [],
+  );
+  if (headings.length) {
+    if (headings[0].index > 0)
+      headings.unshift({ id: segments[0].id, title: "Início do documento", index: 0 });
+    return headings;
+  }
+  return segments.flatMap((b, i) =>
+    i % 20 === 0
+      ? [
+          {
+            id: b.id,
+            index: i,
+            title:
+              segments.length <= 20
+                ? "Início do documento"
+                : "Segmentos " + (i + 1) + "–" + Math.min(i + 20, segments.length),
+          },
+        ]
+      : [],
+  );
+}
+export function exportName(doc: Doc, lang: string, format: string, draft: boolean) {
+  const encoder = new TextEncoder();
+  const part = (s: string, max: number) => {
+    const slug = s.replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "") || "Documento";
+    let result = "",
+      length = 0;
+    for (const c of slug) {
+      length += encoder.encode(c).length;
+      if (length > max) break;
+      result += c;
+    }
+    return result;
+  };
+  return part(doc.name, 155) + "_" + part(lang, 40) + (draft ? "_rascunho" : "") + "." + format;
+}

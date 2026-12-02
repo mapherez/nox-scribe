@@ -1,0 +1,316 @@
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./ui";
+import { language, proposal, wordDiff, type Block, type Project, type Term } from "./workspace";
+const entities: Record<string, string> = { lt: "<", gt: ">", amp: "&" };
+const reviewLabels: Record<string, string> = {
+  meaning: "Sentido",
+  terminology: "Terminologia",
+  fluency: "Fluidez",
+  style: "Estilo",
+  minor: "Menor",
+  major: "Maior",
+  critical: "Crítica",
+};
+export function Diff({ before, after }: { before: string; after: string }) {
+  const parts = useMemo(() => wordDiff(before, after), [before, after]);
+  return (
+    <span className="diff">
+      {parts.map((p, i) =>
+        p.type === "add" ? (
+          <ins key={i}>{p.text}</ins>
+        ) : p.type === "remove" ? (
+          <del key={i}>{p.text}</del>
+        ) : (
+          p.text
+        ),
+      )}
+    </span>
+  );
+}
+function DocumentText({ text, formatted }: { text: string; formatted: boolean }) {
+  if (!formatted) return <>{text}</>;
+  // DOCX supports only bold, italic and escaped text. Treat every other tag as text.
+  let bold = 0,
+    italic = 0;
+  return (
+    <>
+      {text.split(/(<\/?[bi]>)/g).map((part, i) => {
+        switch (part) {
+          case "<b>":
+            bold++;
+            return null;
+          case "</b>":
+            bold = Math.max(0, bold - 1);
+            return null;
+          case "<i>":
+            italic++;
+            return null;
+          case "</i>":
+            italic = Math.max(0, italic - 1);
+            return null;
+        }
+        const plain = part.replace(/&(lt|gt|amp);/g, (_, entity: string) => entities[entity] || "");
+        const content = italic ? <em key={i}>{plain}</em> : plain;
+        return bold ? <strong key={i}>{content}</strong> : content;
+      })}
+    </>
+  );
+}
+function TextEditor({
+  value,
+  onChange,
+  label,
+  lang,
+  disabled,
+}: {
+  value: string;
+  onChange: (s: string) => void;
+  label: string;
+  lang: string;
+  disabled: boolean;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const e = ref.current;
+    if (e) {
+      e.style.height = "auto";
+      e.style.height = e.scrollHeight + 3 + "px";
+    }
+  }, [value]);
+  return (
+    <textarea
+      className="target-editor"
+      ref={ref}
+      lang={lang}
+      dir="auto"
+      rows={1}
+      aria-label={label}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      disabled={disabled}
+      placeholder="Escrever tradução…"
+    />
+  );
+}
+export function SegmentRow({
+  b,
+  selected,
+  num,
+  value,
+  reader,
+  locked,
+  project,
+  terms,
+  choose,
+  edit,
+  decide,
+  showMemory,
+}: {
+  b: Block;
+  selected: boolean;
+  num: number;
+  value: string;
+  reader: boolean;
+  locked: boolean;
+  project: Project;
+  terms: Term[];
+  choose: (id: string) => void;
+  edit: (b: Block, v: string) => void;
+  decide: (b: Block, action: string, extra?: Record<string, unknown>) => Promise<void>;
+  showMemory: () => void;
+}) {
+  const [editingProposal, setEditingProposal] = useState(false);
+  const [dismiss, setDismiss] = useState<number | null>(null);
+  const [reason, setReason] = useState("");
+  const suggestion = proposal(b);
+  const related = selected
+    ? terms.filter((t) => b.source.toLocaleLowerCase().includes(t.source.toLocaleLowerCase()))
+    : [];
+  const preview = selected && !!suggestion && !editingProposal;
+  return (
+    <section
+      id={"segment-" + b.id}
+      className={"segment" + (selected ? " selected" : "")}
+      aria-label={"Segmento " + num}
+      tabIndex={-1}
+    >
+      <button
+        className="segment-num"
+        aria-label={
+          "Selecionar segmento " +
+          num +
+          (b.status === "approved" ? " · Aprovado" : suggestion ? " · Sugestão pendente" : "")
+        }
+        onClick={() => choose(b.id)}
+      >
+        {num}
+        {b.status === "approved" && <Icon name="check" />}
+        {suggestion && (
+          <span className="suggestion-mark" aria-label="Sugestão pendente">
+            ◆
+          </span>
+        )}
+      </button>
+      <div className="source prose" lang={project.source_lang}>
+        <small className="mobile-label">Original · {language(project.source_lang)}</small>
+        <span dir="auto">
+          <DocumentText text={b.meta?.rich_source ?? b.source} formatted={!!b.meta?.rich_source} />
+        </span>
+      </div>
+      <div className="target">
+        <small className="mobile-label">Tradução · {language(project.target_lang)}</small>
+        {!selected ? (
+          <button
+            className={"target-preview prose" + (!value ? " placeholder" : "")}
+            aria-label={"Abrir tradução do segmento " + num}
+            lang={project.target_lang}
+            onClick={() => choose(b.id)}
+          >
+            <DocumentText text={value || "Por traduzir"} formatted={b.meta?.kind === "docx"} />
+          </button>
+        ) : preview ? (
+          <div className="prose" lang={project.target_lang}>
+            <Diff before={value} after={suggestion.proposed} />
+          </div>
+        ) : reader ? (
+          <div className="prose" lang={project.target_lang} dir="auto">
+            <DocumentText text={value || "Por traduzir"} formatted={b.meta?.kind === "docx"} />
+          </div>
+        ) : (
+          <TextEditor
+            value={value}
+            onChange={(v) => edit(b, v)}
+            disabled={locked}
+            lang={project.target_lang}
+            label={"Tradução do segmento " + num}
+          />
+        )}
+        {selected && !reader && !preview && b.meta?.kind === "docx" && /<\/?[bi]>/.test(value) && (
+          <small>As marcas de negrito e itálico preservam a formatação do DOCX.</small>
+        )}
+        {selected && suggestion && (
+          <div className="proposal">
+            <strong>Alteração proposta</strong>
+            <small>
+              {[suggestion.category, suggestion.severity]
+                .filter((v) => typeof v === "string" && v)
+                .map((v) => reviewLabels[v] || v)
+                .join(" · ")}
+            </small>
+            {typeof suggestion.explanation === "string" && <p>{suggestion.explanation}</p>}
+            {!reader && (
+              <>
+                <div className="actions">
+                  <button
+                    className="button primary"
+                    disabled={locked || value !== (suggestion.base_target ?? b.target)}
+                    onClick={() =>
+                      void decide(b, "apply_suggestion", {
+                        proposal: suggestion.proposed,
+                      })
+                    }
+                  >
+                    Aplicar alteração
+                  </button>
+                  <button
+                    className="text-action"
+                    disabled={locked}
+                    onClick={() =>
+                      void decide(b, "reject_suggestion", {
+                        proposal: suggestion.proposed,
+                      })
+                    }
+                  >
+                    Manter a minha versão
+                  </button>
+                  <button
+                    className="text-action"
+                    onClick={() => setEditingProposal(!editingProposal)}
+                  >
+                    {editingProposal ? "Comparar" : "Editar"}
+                  </button>
+                </div>
+                {value !== (suggestion.base_target ?? b.target) && (
+                  <p>O texto mudou desde esta proposta. Podes comparar e editar a tua versão.</p>
+                )}
+              </>
+            )}
+          </div>
+        )}
+        {selected && !!related.length && (
+          <div className="hints">
+            <Icon name="book" />
+            <strong>Glossário</strong>
+            <span>{related.map((t) => t.source + " → " + t.target).join(" · ")}</span>
+          </div>
+        )}
+        {selected && !!b.memory?.length && (
+          <button className="text-action" onClick={showMemory}>
+            Memória · {b.memory.length} correspondências
+          </button>
+        )}
+        {selected && !!b.qa?.length && (
+          <div className="quality">
+            {b.qa.map((q, i) => (
+              <div key={q.type + "-" + i}>
+                <div>
+                  <Icon name="warning" />
+                  <span>
+                    {q.message}
+                    {q.dismissed && " · Dispensado: " + q.reason}
+                  </span>
+                  {!q.dismissed && !reader && (
+                    <button
+                      className="text-action"
+                      onClick={() => {
+                        setDismiss(i);
+                        setReason("");
+                      }}
+                    >
+                      Dispensar
+                    </button>
+                  )}
+                </div>
+                {!q.dismissed && dismiss === i && (
+                  <form
+                    className="stack"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (reason.trim())
+                        void decide(b, "dismiss_qa", {
+                          qa_message: q.message,
+                          reason,
+                        });
+                    }}
+                  >
+                    <label>
+                      Justificação
+                      <input
+                        autoFocus
+                        required
+                        value={reason}
+                        onChange={(e) => setReason(e.target.value)}
+                      />
+                    </label>
+                    <div className="actions">
+                      <button className="button" disabled={locked}>
+                        Guardar justificação
+                      </button>
+                      <button
+                        type="button"
+                        className="text-action"
+                        onClick={() => setDismiss(null)}
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

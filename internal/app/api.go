@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,14 +38,15 @@ type block struct {
 	Meta       any    `json:"meta,omitempty"`
 }
 type document struct {
-	ID        string   `json:"id"`
-	ProjectID string   `json:"project_id"`
-	Name      string   `json:"name"`
-	Format    string   `json:"format"`
-	Mode      string   `json:"mode"`
-	Status    string   `json:"status"`
-	Blocks    []block  `json:"blocks,omitempty"`
-	Warnings  []string `json:"warnings"`
+	ID        string             `json:"id"`
+	ProjectID string             `json:"project_id"`
+	Name      string             `json:"name"`
+	Format    string             `json:"format"`
+	Mode      string             `json:"mode"`
+	Status    string             `json:"status"`
+	Blocks    []block            `json:"blocks,omitempty"`
+	Warnings  []string           `json:"warnings"`
+	Progress  *editorialProgress `json:"progress,omitempty"`
 }
 type job struct {
 	ID         string `json:"id"`
@@ -130,6 +132,8 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /api/projects/{project}/members", s.protected(s.listMembers))
 	m.HandleFunc("PUT /api/projects/{project}/members/{email}", s.protected(s.setMember))
 	m.HandleFunc("DELETE /api/projects/{project}/members/{email}", s.protected(s.removeMember))
+	m.HandleFunc("GET /api/documents", s.protected(s.listDocuments))
+	m.HandleFunc("GET /api/projects/{project}/terms", s.protected(s.projectTerms))
 	m.HandleFunc("GET /api/projects/{project}/documents", s.protected(s.listDocuments))
 	m.HandleFunc("POST /api/projects/{project}/documents", s.protected(s.createDocument))
 	m.HandleFunc("GET /api/documents/{document}", s.protected(s.getDocument))
@@ -144,6 +148,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /api/glossaries", s.protected(s.listGlossaries))
 	m.HandleFunc("POST /api/glossaries", s.protected(s.createGlossary))
 	m.HandleFunc("GET /api/glossaries/{glossary}/terms", s.protected(s.listTerms))
+	m.HandleFunc("GET /api/glossaries/{glossary}/terms/{term}/example", s.protected(s.termExample))
 	m.HandleFunc("POST /api/glossaries/{glossary}/terms", s.protected(s.addTerm))
 	m.HandleFunc("DELETE /api/glossaries/{glossary}/terms/{term}", s.protected(s.deleteTerm))
 	m.HandleFunc("GET /api/memories", s.protected(s.listMemories))
@@ -343,10 +348,19 @@ func (s *server) removeMember(w http.ResponseWriter, r *http.Request, p principa
 
 func (s *server) listDocuments(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("project")
-	if !s.requireProject(w, p, id, false) {
-		return
+	query := "SELECT id,project_id,name,format,mode,status,blocks FROM documents"
+	var args []any
+	if id != "" {
+		if !s.requireProject(w, p, id, false) {
+			return
+		}
+		query += " WHERE project_id=?"
+		args = append(args, id)
+	} else if !p.Owner {
+		query += " WHERE project_id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?))"
+		args = append(args, p.Subject, p.Email)
 	}
-	rows, err := s.db.Query("SELECT id,project_id,name,format,mode,status FROM documents WHERE project_id=? ORDER BY created DESC", id)
+	rows, err := s.db.Query(query+" ORDER BY created DESC,rowid DESC", args...)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -354,13 +368,27 @@ func (s *server) listDocuments(w http.ResponseWriter, r *http.Request, p princip
 	defer rows.Close()
 	out := []document{}
 	for rows.Next() {
-		var x document
-		if rows.Scan(&x.ID, &x.ProjectID, &x.Name, &x.Format, &x.Mode, &x.Status) == nil {
-			out = append(out, x)
+		var d document
+		var raw string
+		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Name, &d.Format, &d.Mode, &d.Status, &raw); err != nil {
+			dbError(w, err)
+			return
 		}
+		progress, err := countSegments(raw)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		d.Progress = &progress
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		dbError(w, err)
+		return
 	}
 	writeJSON(w, 200, out)
 }
+
 func saveUpload(r *http.Request, key, path string) (bool, error) {
 	f, _, err := r.FormFile(key)
 	if errors.Is(err, http.ErrMissingFile) {
@@ -457,6 +485,21 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 	} else {
 		target = ""
 	}
+	start := r.FormValue("start") == "true"
+	var model string
+	if start {
+		if err = s.db.QueryRow("SELECT model FROM projects WHERE id=?", projectID).Scan(&model); err != nil {
+			dbError(w, err)
+			return
+		}
+		if model == "" {
+			model = os.Getenv("OMLX_DEFAULT_MODEL")
+		}
+		if model == "" {
+			writeError(w, 400, "Escolhe um modelo nas definições do projeto ou usa «Só importar».")
+			return
+		}
+	}
 	now := time.Now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -474,6 +517,17 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 	if err != nil {
 		dbError(w, err)
 		return
+	}
+	if start {
+		kind := "translate"
+		if mode == "review" {
+			kind = "review"
+		}
+		_, err = tx.Exec("INSERT INTO jobs(id,project_id,document_id,kind,status,model,options,created,updated) VALUES(?,?,?,?,'waiting_import',?,?,?,?)", randomHex(16), projectID, id, kind, model, `{"missing_only":true}`, now, now)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		dbError(w, err)
@@ -499,6 +553,14 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		dbError(w, err)
 		return
 	}
+	// The editor polls while a worker or another editor may be changing the document.
+	etag := "\"" + tokenHash(id+"|"+x.Status+"|"+warnings+"|"+raw) + "\""
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	_ = json.Unmarshal([]byte(raw), &x.Blocks)
 	_ = json.Unmarshal([]byte(warnings), &x.Warnings)
 	writeJSON(w, 200, x)
@@ -513,7 +575,13 @@ func (s *server) confirmDocument(w http.ResponseWriter, r *http.Request, p princ
 	if !s.requireProject(w, p, projectID, true) {
 		return
 	}
-	result, err := s.db.Exec("UPDATE documents SET status='ready' WHERE id=? AND status='needs_confirmation'", id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec("UPDATE documents SET status='ready' WHERE id=? AND status='needs_confirmation'", id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -521,6 +589,14 @@ func (s *server) confirmDocument(w http.ResponseWriter, r *http.Request, p princ
 	n, _ := result.RowsAffected()
 	if n == 0 {
 		writeError(w, 409, "document does not need confirmation")
+		return
+	}
+	if _, err = tx.Exec("UPDATE jobs SET status='queued',updated=? WHERE document_id=? AND status='waiting_import'", time.Now().Unix(), id); err != nil {
+		dbError(w, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		dbError(w, err)
 		return
 	}
 	w.WriteHeader(204)
@@ -537,13 +613,17 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	var input struct {
-		Target  string `json:"target"`
-		Action  string `json:"action"`
-		QAIndex int    `json:"qa_index"`
-		Reason  string `json:"reason"`
+		Target     string  `json:"target"`
+		Action     string  `json:"action"`
+		BaseTarget *string `json:"base_target"`
+		BaseStatus *string `json:"base_status"`
+		Proposal   *string `json:"proposal"`
+		QAIndex    int     `json:"qa_index"`
+		QAMessage  *string `json:"qa_message"`
+		Reason     string  `json:"reason"`
 	}
-	if decode(r, &input) != nil || !inSet(input.Action, "edit", "approve", "reject_suggestion", "accept_suggestion", "dismiss_qa") {
-		writeError(w, 400, "invalid block action")
+	if decode(r, &input) != nil || !inSet(input.Action, "edit", "approve", "reject_suggestion", "accept_suggestion", "apply_suggestion", "dismiss_qa") {
+		writeError(w, 400, "Ação de edição inválida.")
 		return
 	}
 	var raw string
@@ -567,26 +647,53 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		writeError(w, 404, "block unavailable")
 		return
 	}
-	before := item.Target
+	if !editableBlock(*item) {
+		writeError(w, 400, "Este segmento está protegido.")
+		return
+	}
+	if input.Action == "edit" && input.Target == item.Target && item.Status == "edited" {
+		writeJSON(w, 200, item)
+		return
+	}
+	if (input.BaseTarget != nil && *input.BaseTarget != item.Target) || (input.BaseStatus != nil && *input.BaseStatus != item.Status) {
+		writeError(w, 409, "O segmento foi alterado noutra sessão.")
+		return
+	}
+	before, oldStatus := item.Target, item.Status
+	suggestion, _ := item.Suggestion.(map[string]any)
+	if oldStatus == "approved" || oldStatus == "rejected" {
+		suggestion = nil
+		item.Suggestion = nil
+	}
+	if input.Proposal != nil && (suggestion == nil || suggestion["proposed"] != *input.Proposal) {
+		writeError(w, 409, "A proposta foi atualizada.")
+		return
+	}
 	if input.Action == "approve" && strings.TrimSpace(item.Source) != "" && strings.TrimSpace(input.Target) == "" {
 		writeError(w, 400, "A tradução está vazia.")
 		return
 	}
-	if input.Action == "accept_suggestion" {
-		suggestion, ok := item.Suggestion.(map[string]any)
-		if !ok {
-			writeError(w, 400, "no suggestion")
-			return
-		}
+	if input.Action == "accept_suggestion" || input.Action == "apply_suggestion" {
 		proposed, _ := suggestion["proposed"].(string)
 		if proposed == "" {
-			writeError(w, 400, "no proposed text")
+			writeError(w, 409, "Esta sugestão já foi resolvida.")
 			return
 		}
-		item.Target = proposed
-		item.Status = "approved"
+		if base, ok := suggestion["base_target"].(string); ok && base != before {
+			writeError(w, 409, "O texto mudou desde esta proposta. Compara as versões antes de editar.")
+			return
+		}
+		item.Target, item.Status, item.Suggestion = proposed, "edited", nil
+		if input.Action == "accept_suggestion" {
+			item.Status = "approved"
+		}
 	} else if input.Action == "reject_suggestion" {
-		item.Status = "rejected"
+		if suggestion == nil {
+			writeError(w, 409, "Esta sugestão já foi resolvida.")
+			return
+		}
+		item.Suggestion = nil
+		item.Status = "edited"
 	} else if input.Action == "dismiss_qa" {
 		items, ok := item.QA.([]any)
 		if !ok || input.QAIndex < 0 || input.QAIndex >= len(items) || strings.TrimSpace(input.Reason) == "" {
@@ -594,8 +701,8 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 			return
 		}
 		warning, ok := items[input.QAIndex].(map[string]any)
-		if !ok {
-			writeError(w, 400, "invalid warning")
+		if !ok || (input.QAMessage != nil && warning["message"] != *input.QAMessage) {
+			writeError(w, 409, "O aviso mudou. Volta a verificar o segmento.")
 			return
 		}
 		warning["dismissed"] = true
@@ -604,11 +711,15 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		item.Target = input.Target
 		if input.Action == "approve" {
 			item.Status = "approved"
+			item.Suggestion = nil
 		} else {
+			if suggestion != nil && suggestion["base_target"] == nil {
+				suggestion["base_target"] = before
+			}
 			item.Status = "edited"
 		}
 	}
-	if inSet(input.Action, "edit", "approve", "accept_suggestion") {
+	if inSet(input.Action, "edit", "approve", "accept_suggestion", "apply_suggestion") {
 		issues := makeQA(item.Source, item.Target, projectID, s)
 		if meta, ok := item.Meta.(map[string]any); ok {
 			original, _ := meta["rich_source"].(string)
@@ -616,25 +727,51 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 				issues = append(issues, map[string]any{"type": "formatting", "message": "A ênfase do original pode não ter sido preservada."})
 			}
 		}
+		// Keep a human dismissal when the same warning survives an edit.
+		oldIssues, _ := item.QA.([]any)
+		for _, issue := range issues {
+			for _, old := range oldIssues {
+				q, ok := old.(map[string]any)
+				if ok && q["dismissed"] == true && q["type"] == issue["type"] && q["message"] == issue["message"] {
+					issue["dismissed"] = true
+					issue["reason"] = q["reason"]
+					break
+				}
+			}
+		}
 		item.QA = issues
 	}
 	updated, _ := json.Marshal(blocks)
-	result, err := s.db.Exec("UPDATE documents SET blocks=? WHERE id=? AND blocks=?", string(updated), id, raw)
+	tx, err := s.db.Begin()
 	if err != nil {
 		dbError(w, err)
 		return
 	}
-	n, _ := result.RowsAffected()
-	if n == 0 {
-		writeError(w, 409, "document changed; reload and try again")
+	defer tx.Rollback()
+	result, err := tx.Exec("UPDATE documents SET blocks=? WHERE id=? AND blocks=?", string(updated), id, raw)
+	if err != nil {
+		dbError(w, err)
 		return
 	}
-	s.db.Exec("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)", id, item.ID, p.Subject, input.Action, before, item.Target, time.Now().Unix())
-	if item.Status == "approved" && item.Source != "" && item.Target != "" {
-		var src, dst string
-		_ = s.db.QueryRow("SELECT source_lang,target_lang FROM projects WHERE id=?", projectID).Scan(&src, &dst)
-		hash := normalizedHash(item.Source)
-		s.db.Exec("INSERT INTO memory_entries(id,memory_id,source_lang,target_lang,source_hash,source,target,origin_document,created) VALUES(?,?,?,?,?,?,?,?,?)", randomHex(16), "project-"+projectID, src, dst, hash, item.Source, item.Target, id, time.Now().Unix())
+	if n, _ := result.RowsAffected(); n == 0 {
+		writeError(w, 409, "O documento mudou durante a gravação. Tenta novamente.")
+		return
+	}
+	_, err = tx.Exec("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)", id, item.ID, p.Subject, input.Action, before, item.Target, time.Now().Unix())
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if inSet(input.Action, "approve", "accept_suggestion") && (oldStatus != "approved" || before != item.Target) {
+		_, err = tx.Exec(`INSERT INTO memory_entries(id,memory_id,source_lang,target_lang,source_hash,source,target,origin_document,created) SELECT ?,?,source_lang,target_lang,?,?,?,?,? FROM projects WHERE id=?`, randomHex(16), "project-"+projectID, normalizedHash(item.Source), item.Source, item.Target, id, time.Now().Unix(), projectID)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		dbError(w, err)
+		return
 	}
 	writeJSON(w, 200, item)
 }
@@ -651,7 +788,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request, p principal) {
 	if !s.requireProject(w, p, projectID, false) {
 		return
 	}
-	rows, err := s.db.Query("SELECT block_id,actor,action,before_text,after_text,created FROM changes WHERE document_id=? ORDER BY id DESC LIMIT 5000", id)
+	rows, err := s.db.Query(`SELECT block_id,actor,action,before_text,after_text,created, COALESCE((SELECT email FROM members WHERE project_id=? AND subject=changes.actor LIMIT 1),'') FROM changes WHERE document_id=? ORDER BY id DESC LIMIT 5000`, projectID, id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -659,10 +796,13 @@ func (s *server) history(w http.ResponseWriter, r *http.Request, p principal) {
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var b, a, act, before, after string
+		var b, a, act, before, after, label string
 		var created int64
-		if rows.Scan(&b, &a, &act, &before, &after, &created) == nil {
-			out = append(out, map[string]any{"block_id": b, "actor": a, "action": act, "before": before, "after": after, "created": created})
+		if rows.Scan(&b, &a, &act, &before, &after, &created, &label) == nil {
+			if strings.HasPrefix(a, "model:") {
+				label = "Modelo · " + strings.TrimPrefix(a, "model:")
+			}
+			out = append(out, map[string]any{"block_id": b, "actor": a, "actor_label": label, "action": act, "before": before, "after": after, "created": created})
 		}
 	}
 	writeJSON(w, 200, out)
@@ -679,40 +819,42 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	var input struct {
-		Kind   string `json:"kind"`
-		Model  string `json:"model"`
-		Format string `json:"format"`
+		Kind        string `json:"kind"`
+		Model       string `json:"model"`
+		Format      string `json:"format"`
+		MissingOnly bool   `json:"missing_only"`
 	}
 	if decode(r, &input) != nil || !inSet(input.Kind, "translate", "review", "export") {
 		writeError(w, 400, "invalid job kind")
 		return
 	}
-	var mode, status, format, projectModel string
-	_ = s.db.QueryRow("SELECT mode,status,format FROM documents WHERE id=?", id).Scan(&mode, &status, &format)
+	var mode, status, projectModel string
+	if err = s.db.QueryRow("SELECT mode,status FROM documents WHERE id=?", id).Scan(&mode, &status); err != nil {
+		dbError(w, err)
+		return
+	}
 	if status != "ready" {
-		writeError(w, 409, "document is not ready")
+		writeError(w, 409, "Conclui a importação antes de iniciar a tarefa.")
 		return
 	}
 	if input.Kind == "translate" && mode != "translation" {
-		writeError(w, 400, "job does not match document mode")
+		writeError(w, 400, "Este documento foi importado para revisão.")
 		return
 	}
-	if input.Kind == "review" {
+	if input.Kind == "review" || input.Kind == "export" {
 		var raw string
 		if err = s.db.QueryRow("SELECT blocks FROM documents WHERE id=?", id).Scan(&raw); err != nil {
 			dbError(w, err)
 			return
 		}
-		var blocks []block
-		if json.Unmarshal([]byte(raw), &blocks) != nil {
-			writeError(w, 500, "invalid document state")
+		progress, err := countSegments(raw)
+		if err != nil {
+			dbError(w, err)
 			return
 		}
-		for _, b := range blocks {
-			if strings.TrimSpace(b.Source) != "" && strings.TrimSpace(b.Target) == "" {
-				writeError(w, 409, "translate every segment before reviewing")
-				return
-			}
+		if missing := progress.Total - progress.Translated; missing > 0 {
+			writeError(w, 409, fmt.Sprintf("Há %d segmentos sem tradução.", missing))
+			return
 		}
 	}
 	if input.Kind == "export" && !inSet(input.Format, "txt", "md", "docx") {
@@ -727,15 +869,22 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		input.Model = os.Getenv("OMLX_DEFAULT_MODEL")
 	}
 	if input.Kind != "export" && input.Model == "" {
-		writeError(w, 400, "configure a model")
+		writeError(w, 400, "Escolhe um modelo nas opções da tarefa ou nas definições do projeto.")
 		return
 	}
-	options, _ := json.Marshal(map[string]string{"format": input.Format})
+	options, _ := json.Marshal(map[string]any{"format": input.Format, "missing_only": input.MissingOnly})
 	jobID := randomHex(16)
 	now := time.Now().Unix()
-	_, err = s.db.Exec("INSERT INTO jobs(id,project_id,document_id,kind,model,options,created,updated) VALUES(?,?,?,?,?,?,?,?)", jobID, projectID, id, input.Kind, input.Model, string(options), now, now)
+	// Do not queue the same operation twice from different sessions.
+	result, err := s.db.Exec(`INSERT INTO jobs(id,project_id,document_id,kind,model,options,created,updated)
+	  SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE document_id=? AND status IN ('queued','running','waiting_import') AND kind=?)`,
+		jobID, projectID, id, input.Kind, input.Model, string(options), now, now, id, input.Kind)
 	if err != nil {
 		dbError(w, err)
+		return
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		writeError(w, 409, "Esta tarefa já está em fila ou em curso.")
 		return
 	}
 	writeJSON(w, 201, map[string]string{"id": jobID})
@@ -767,15 +916,39 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 }
 func (s *server) cancelJob(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("job")
-	var projectID string
-	if s.db.QueryRow("SELECT project_id FROM jobs WHERE id=?", id).Scan(&projectID) != nil {
+	var projectID, docID, kind string
+	if s.db.QueryRow("SELECT project_id,document_id,kind FROM jobs WHERE id=?", id).Scan(&projectID, &docID, &kind) != nil {
 		writeError(w, 404, "job unavailable")
 		return
 	}
 	if !s.requireProject(w, p, projectID, true) {
 		return
 	}
-	s.db.Exec("UPDATE jobs SET status='cancelled',updated=? WHERE id=? AND status IN ('queued','running')", time.Now().Unix(), id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec("UPDATE jobs SET status='cancelled',updated=? WHERE id=? AND status IN ('queued','running')", time.Now().Unix(), id)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if n, _ := result.RowsAffected(); n > 0 && kind == "import" {
+		if _, err = tx.Exec("UPDATE jobs SET status='cancelled' WHERE document_id=? AND status='waiting_import'", docID); err != nil {
+			dbError(w, err)
+			return
+		}
+		if _, err = tx.Exec("UPDATE documents SET status='import_error' WHERE id=? AND status='importing'", docID); err != nil {
+			dbError(w, err)
+			return
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		dbError(w, err)
+		return
+	}
 	w.WriteHeader(204)
 }
 func (s *server) listExports(w http.ResponseWriter, r *http.Request, p principal) {
@@ -788,7 +961,7 @@ func (s *server) listExports(w http.ResponseWriter, r *http.Request, p principal
 	if !s.requireProject(w, p, projectID, false) {
 		return
 	}
-	rows, err := s.db.Query("SELECT id,format,created FROM exports WHERE document_id=? ORDER BY created DESC", id)
+	rows, err := s.db.Query("SELECT e.id,e.format,e.created,e.path,d.name,p.target_lang FROM exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.document_id=? ORDER BY e.created DESC,e.rowid DESC", id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -796,17 +969,17 @@ func (s *server) listExports(w http.ResponseWriter, r *http.Request, p principal
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var eid, fmt string
+		var eid, fmt, path, title, lang string
 		var created int64
-		if rows.Scan(&eid, &fmt, &created) == nil {
-			out = append(out, map[string]any{"id": eid, "format": fmt, "created": created})
+		if rows.Scan(&eid, &fmt, &created, &path, &title, &lang) == nil {
+			out = append(out, map[string]any{"id": eid, "format": fmt, "created": created, "filename": exportFilename(path, title, lang, fmt)})
 		}
 	}
 	writeJSON(w, 200, out)
 }
 func (s *server) downloadExport(w http.ResponseWriter, r *http.Request, p principal) {
-	var docID, format, path string
-	if s.db.QueryRow("SELECT document_id,format,path FROM exports WHERE id=?", r.PathValue("export")).Scan(&docID, &format, &path) != nil {
+	var docID, format, path, title, lang string
+	if s.db.QueryRow("SELECT e.document_id,e.format,e.path,d.name,p.target_lang FROM exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.id=?", r.PathValue("export")).Scan(&docID, &format, &path, &title, &lang) != nil {
 		writeError(w, 404, "export unavailable")
 		return
 	}
@@ -818,7 +991,7 @@ func (s *server) downloadExport(w http.ResponseWriter, r *http.Request, p princi
 		writeError(w, 500, "invalid export path")
 		return
 	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=scribe-%s.%s", docID, format))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": exportFilename(path, title, lang, format)}))
 	http.ServeFile(w, r, path)
 }
 
