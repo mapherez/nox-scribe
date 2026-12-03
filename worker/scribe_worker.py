@@ -442,7 +442,82 @@ def completion_error(body: object, status: int | None = None) -> Exception:
     return RuntimeError(f"{label}: {message[:800]}")
 
 
-def chat(model: str, system: str, user: str, *, json_output: bool = False) -> str:
+Activity = Callable[[str, str], None]
+
+
+def stream_events(response):
+    data = []
+    for raw in response:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+        elif not line and data:
+            yield "\n".join(data)
+            data.clear()
+    if data:
+        yield "\n".join(data)
+
+
+def stream_completion(response, activity: Activity | None, json_output: bool) -> dict:
+    parts = []
+    reason = None
+    preview = prefix = ""
+    for event in stream_events(response):
+        if event == "[DONE]":
+            break
+        try:
+            frame = json.loads(event)
+        except ValueError as error:
+            raise ValueError(
+                "O oMLX enviou um evento de streaming incompleto ou inválido."
+            ) from error
+        if not isinstance(frame, dict):
+            raise ValueError("O oMLX enviou um evento de streaming inválido.")
+        if "error" in frame or "detail" in frame:
+            raise completion_error(frame)
+        choices = frame.get("choices")
+        if not choices:  # Usage and timing frames have no choice.
+            continue
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        if delta.get("refusal"):
+            raise ValueError("O modelo recusou o pedido.")
+        if delta.get("reasoning_content") and activity:
+            activity("processing", "")
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            parts.append(content)
+            if activity:
+                # Only expose ordinary translation text. Review JSON and inline
+                # reasoning wrappers are handled after the response is complete.
+                prefix = (prefix + content).lstrip()[:12]
+                preview = (preview + content)[-1200:]
+                hidden = (
+                    not prefix
+                    or prefix.startswith(("{", "<think"))
+                    or "<think>".startswith(prefix)
+                )
+                activity("generating", "" if json_output or hidden else preview)
+        if choice.get("finish_reason"):
+            reason = choice["finish_reason"]
+    if reason is None:
+        raise ValueError(
+            "A ligação ao oMLX terminou antes de o segmento estar concluído."
+        )
+    return {
+        "choices": [{"finish_reason": reason, "message": {"content": "".join(parts)}}]
+    }
+
+
+def chat(
+    model: str,
+    system: str,
+    user: str,
+    *,
+    json_output: bool = False,
+    thinking: bool | None = None,
+    activity: Activity | None = None,
+) -> str:
     endpoint = local_model_url() + "/chat/completions"
     payload = {
         "model": model,
@@ -451,8 +526,10 @@ def chat(model: str, system: str, user: str, *, json_output: bool = False) -> st
             {"role": "user", "content": user},
         ],
         "temperature": 0.2,
-        "stream": False,
+        "stream": True,
     }
+    if thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": thinking}
     if json_output:
         payload["response_format"] = {"type": "json_object"}
     headers = {"Content-Type": "application/json"}
@@ -464,11 +541,17 @@ def chat(model: str, system: str, user: str, *, json_output: bool = False) -> st
         endpoint, json.dumps(payload).encode(), headers=headers, method="POST"
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    if activity:
+        activity("waiting", "")
     try:
         with opener.open(
             request, timeout=int(os.getenv("OMLX_TIMEOUT_SECONDS", "600"))
         ) as response:
-            body = json.load(response)
+            media_type = getattr(response, "headers", {}).get("Content-Type", "")
+            if media_type.partition(";")[0].strip().lower() == "text/event-stream":
+                body = stream_completion(response, activity, json_output)
+            else:
+                body = json.load(response)
     except urllib.error.HTTPError as error:
         with error:
             try:
@@ -493,6 +576,11 @@ def chat(model: str, system: str, user: str, *, json_output: bool = False) -> st
     if message.get("refusal"):
         raise ValueError(f"O pedido foi recusado: {str(message['refusal'])[:600]}")
     content = message.get("content")
+    if isinstance(content, str) and content.lstrip().startswith("<think>"):
+        _, end, content = content.partition("</think>")
+        if not end:
+            content = ""
+        content = content.lstrip()
     if not isinstance(content, str) or not content.strip():
         raise ValueError("O oMLX devolveu uma mensagem sem texto final.")
     return content
@@ -558,6 +646,8 @@ def translate_text(
     *,
     rich_text: bool,
     cancelled: Callable[[], bool],
+    thinking: bool | None = None,
+    activity: Activity | None = None,
 ) -> str:
     if not text.strip():
         return text
@@ -573,7 +663,9 @@ def translate_text(
             raise InterruptedError("Tarefa cancelada.")
         prompt = json.dumps({"context": reference, "text": part}, ensure_ascii=False)
         try:
-            return translation_content(chat(model, system, prompt), part)
+            return translation_content(
+                chat(model, system, prompt, thinking=thinking, activity=activity), part
+            )
         except CompletionLimitError:
             if reference.get("previous") or reference.get("next"):
                 return translate(part, {**reference, "previous": "", "next": ""})
@@ -640,14 +732,35 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     ).fetchone()
     if document["status"] != "ready":
         raise ValueError("Document is not ready")
-    terms = relevant_terms(db, item["project_id"])
-    blocks = json.loads(document["blocks"])
+    options = json.loads(item["options"] or "{}")
+    if "blocks" not in options:
+        options.update(
+            project=dict(project),
+            terms=relevant_terms(db, item["project_id"]),
+            blocks=json.loads(document["blocks"]),
+            model=item["model"],
+        )
+    project, terms, blocks = options["project"], options["terms"], options["blocks"]
     translating = item["kind"] == "translate"
-    missing_only = json.loads(item["options"] or "{}").get("missing_only", False)
+    missing_only = options.get("missing_only", False)
+    thinking = options.get("enable_thinking")
     segments = [(i, block) for i, block in enumerate(blocks) if editable_block(block)]
+    scoped = list(enumerate(segments, start=1))
+    section = options.get("section")
+    if section is not None:
+        ids = [block["id"] for _, block in segments]
+        try:
+            first, last = ids.index(section["id"]), ids.index(section["last_id"])
+        except (ValueError, KeyError) as error:
+            raise ValueError("A secção da tarefa já não está disponível.") from error
+        if first > last:
+            raise ValueError("Os limites da secção são inválidos.")
+        scoped = scoped[first : last + 1]
+    if not translating and any(not b.get("target", "").strip() for _, (_, b) in scoped):
+        raise ValueError("Ainda há segmentos sem tradução na seleção.")
     work = [
         (number, index, block)
-        for number, (index, block) in enumerate(segments, start=1)
+        for number, (index, block) in scoped
         if not (
             block.get("target", "").strip()
             and (
@@ -656,17 +769,21 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             )
         )
     ]
-    snapshot = {
-        "missing_only": missing_only,
-        "project": dict(project),
-        "terms": terms,
-        "blocks": blocks,
-        "model": item["model"],
-    }
-    db.execute(
-        "UPDATE jobs SET options=?,progress=0,total=? WHERE id=?",
-        (json.dumps(snapshot, ensure_ascii=False), len(work), item["id"]),
-    )
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "UPDATE jobs SET options=?,total=? WHERE id=?",
+            (json.dumps(options, ensure_ascii=False), len(work), item["id"]),
+        )
+        db.execute(
+            "INSERT INTO job_activity(job_id,section_title,thinking,started) VALUES(?,?,?,?) ON CONFLICT(job_id) DO NOTHING",
+            (
+                item["id"],
+                section["title"] if section else "",
+                thinking,
+                int(time.time()),
+            ),
+        )
 
     def cancelled():
         return (
@@ -676,9 +793,30 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             is None
         )
 
-    for completed, (number, index, block) in enumerate(work, start=1):
+    # On a worker restart the same snapshot and committed cursor resume the job.
+    cursor = item["progress"]
+    for completed, (number, index, block) in enumerate(work[cursor:], start=cursor + 1):
         if cancelled():
             return
+        began = time.monotonic()
+        segment_started = int(time.time())
+        last_write = 0.0
+        last_phase = ""
+
+        def activity(phase: str, preview: str):
+            nonlocal last_write, last_phase
+            now = time.monotonic()
+            if phase == last_phase and now - last_write < 0.35:
+                return
+            result = db.execute(
+                """UPDATE job_activity SET segment=?,segment_started=?,phase=?,preview=? WHERE job_id=?
+                   AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='running')""",
+                (number, segment_started, phase, preview, item["id"], item["id"]),
+            )
+            if not result.rowcount:
+                raise InterruptedError("Tarefa cancelada.")
+            last_write, last_phase = now, phase
+
         source = block["source"]
         target = block.get("target", "")
         status = block.get("status")
@@ -711,6 +849,8 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                     rich,
                     rich_text=document["format"] == "docx",
                     cancelled=cancelled,
+                    thinking=thinking,
+                    activity=activity,
                 )
             except (ValueError, OSError, RuntimeError) as error:
                 raise ValueError(
@@ -756,6 +896,8 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                     ensure_ascii=False,
                 ),
                 json_output=True,
+                thinking=thinking,
+                activity=activity,
             )
             result = json.loads(content)
             if not isinstance(result, dict) or not isinstance(
@@ -808,6 +950,10 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             db.execute(
                 "UPDATE jobs SET progress=?,updated=? WHERE id=?",
                 (completed, int(time.time()), item["id"]),
+            )
+            db.execute(
+                "UPDATE job_activity SET segment=0,segment_started=0,phase='',preview='',completed_seconds=completed_seconds+? WHERE job_id=?",
+                (time.monotonic() - began, item["id"]),
             )
 
 

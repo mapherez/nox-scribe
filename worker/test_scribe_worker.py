@@ -19,6 +19,27 @@ def openai_reply(content, finish_reason="stop", **message_fields):
     )
 
 
+class EventStream(io.BytesIO):
+    headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+    def __init__(self, *events):
+        super().__init__()
+        self.events = events
+
+    def __iter__(self):
+        for event in self.events:
+            if callable(event):
+                event()
+                continue
+            data = event if isinstance(event, str) else json.dumps(event)
+            yield ("data: " + data + "\r\n").encode()
+            yield b"\r\n"
+
+
+def frame(delta=None, finish=None):
+    return {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}]}
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -33,6 +54,8 @@ class WorkerTests(unittest.TestCase):
         CREATE TABLE projects(id TEXT, kind TEXT, context TEXT, tone TEXT, audience TEXT, source_lang TEXT, target_lang TEXT);
         CREATE TABLE documents(id TEXT, project_id TEXT, name TEXT, format TEXT, mode TEXT, source_file TEXT, target_file TEXT, blocks TEXT, warnings TEXT, status TEXT);
         CREATE TABLE jobs(id TEXT, project_id TEXT, document_id TEXT, kind TEXT, status TEXT, progress INTEGER, total INTEGER, error TEXT, model TEXT, options TEXT, created INTEGER, updated INTEGER);
+        CREATE TABLE job_activity(job_id TEXT PRIMARY KEY, section_title TEXT NOT NULL, thinking INTEGER, started INTEGER NOT NULL, segment INTEGER DEFAULT 0, segment_started INTEGER DEFAULT 0, phase TEXT DEFAULT '', preview TEXT DEFAULT '', completed_seconds REAL DEFAULT 0);
+        CREATE TRIGGER clear_job_preview AFTER UPDATE OF status ON jobs WHEN NEW.status != 'running' BEGIN UPDATE job_activity SET segment=0,segment_started=0,phase='',preview='' WHERE job_id=NEW.id; END;
         CREATE TABLE glossary_terms(source TEXT, target TEXT, alternatives TEXT, mode TEXT, glossary_id TEXT);
         CREATE TABLE project_glossaries(project_id TEXT, glossary_id TEXT);
         CREATE TABLE memories(id TEXT, name TEXT);
@@ -134,6 +157,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual((job["status"], job["progress"]), ("done", 2), job["error"])
         self.assertEqual(len(requests), 2)
         self.assertNotIn("response_format", requests[0])
+        self.assertNotIn("chat_template_kwargs", requests[0])
+        self.assertTrue(requests[0]["stream"])
         self.assertIn("pt-PT", requests[0]["messages"][0]["content"])
         blocks = json.loads(
             self.db.execute("SELECT blocks FROM documents").fetchone()[0]
@@ -222,6 +247,9 @@ class WorkerTests(unittest.TestCase):
 
         def completion(request, timeout):
             payload = json.loads(request.data)
+            self.assertEqual(
+                payload["chat_template_kwargs"], {"enable_thinking": False}
+            )
             part = json.loads(payload["messages"][-1]["content"])["text"]
             attempts.append(part)
             if len(attempts) == 1:
@@ -251,6 +279,7 @@ class WorkerTests(unittest.TestCase):
             "<b>One. Two.</b>",
             rich_text=True,
             cancelled=lambda: False,
+            thinking=False,
         )
         self.assertEqual(translated, "<b>Um.</b> <b>Dois.</b>")
         self.assertEqual(
@@ -361,6 +390,193 @@ class WorkerTests(unittest.TestCase):
                 self.http.side_effect = [reply]
                 with self.assertRaises(ValueError):
                     worker.chat("mock", "Translate", "Hello")
+
+    def test_scoped_streams_publish_only_translation_and_commit_each_segment(self):
+        self.queue_translation("Outside.\n\nOne.\n\nTwo.\n\nEnd.")
+        scope = {"id": "b2", "last_id": "b4", "title": "Parte central"}
+        self.db.execute(
+            "UPDATE jobs SET options=? WHERE id='j2'",
+            (
+                json.dumps(
+                    {"section": scope, "enable_thinking": False, "missing_only": True}
+                ),
+            ),
+        )
+
+        def observe(expected_phase, expected_preview):
+            def check():
+                row = self.db.execute(
+                    "SELECT segment,phase,preview FROM job_activity WHERE job_id='j2'"
+                ).fetchone()
+                self.assertEqual(tuple(row), (2, expected_phase, expected_preview))
+                self.assertEqual(
+                    self.db.execute(
+                        "SELECT progress FROM jobs WHERE id='j2'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertFalse(
+                    json.loads(
+                        self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+                    )[2]["target"]
+                )
+
+            return check
+
+        self.http.side_effect = [
+            EventStream(
+                frame({"reasoning_content": "private"}),
+                observe("processing", ""),
+                frame({"content": "Um"}),
+                observe("generating", "Um"),
+                frame({"content": "."}),
+                frame(finish="stop"),
+                {"choices": [], "usage": {}},
+                "[DONE]",
+            ),
+            openai_reply("Dois."),
+        ]
+        worker.run_once(self.db)
+        row = self.db.execute(
+            "SELECT status,progress,total,error FROM jobs WHERE id='j2'"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("done", 2, 2, ""))
+        for call in self.http.call_args_list:
+            self.assertEqual(
+                json.loads(call.args[0].data)["chat_template_kwargs"],
+                {"enable_thinking": False},
+            )
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(
+            [b["target"] for b in blocks if worker.editable_block(b)],
+            ["", "Um.", "Dois.", ""],
+        )
+
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock',?,3,3)",
+            (json.dumps({"section": scope, "enable_thinking": True}),),
+        )
+
+        def review(request, timeout):
+            payload = json.loads(request.data)
+            self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+            def during_json():
+                row = self.db.execute(
+                    "SELECT phase,preview FROM job_activity WHERE job_id='review'"
+                ).fetchone()
+                self.assertEqual(tuple(row), ("generating", ""))
+
+            return EventStream(
+                frame({"content": '{"issue":'}),
+                during_json,
+                frame({"content": "false}"}),
+                frame(finish="stop"),
+                "[DONE]",
+            )
+
+        self.http.side_effect = review
+        worker.run_once(self.db)
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT status,progress,error FROM jobs WHERE id='review'"
+                ).fetchone()
+            ),
+            ("done", 2, ""),
+        )
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(
+            [b["status"] for b in blocks if worker.editable_block(b)],
+            ["pending", "reviewed", "reviewed", "pending"],
+        )
+
+    def test_stream_disconnect_and_cancellation_discard_unfinished_text(self):
+        self.queue_translation("Hello")
+        for expected in ["failed", "cancelled"]:
+            self.db.execute("UPDATE jobs SET status='queued',error='' WHERE id='j2'")
+
+            def interrupt():
+                if expected == "cancelled":
+                    self.db.execute("UPDATE jobs SET status='cancelled' WHERE id='j2'")
+
+            self.http.side_effect = [
+                EventStream(
+                    frame({"content": "Parcial"}),
+                    interrupt,
+                    frame(finish="stop")
+                    if expected == "cancelled"
+                    else {"choices": []},
+                    "[DONE]",
+                )
+            ]
+            worker.run_once(self.db)
+            self.assertEqual(
+                tuple(
+                    self.db.execute(
+                        "SELECT status,progress FROM jobs WHERE id='j2'"
+                    ).fetchone()
+                ),
+                (expected, 0),
+            )
+            self.assertEqual(
+                self.db.execute("SELECT preview FROM job_activity").fetchone()[0], ""
+            )
+            self.assertEqual(
+                json.loads(
+                    self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+                )[0]["target"],
+                "",
+            )
+            self.assertEqual(
+                self.db.execute("SELECT COUNT(*) FROM changes").fetchone()[0], 0
+            )
+
+    def test_restart_resumes_original_scope_and_thinking_after_last_commit(self):
+        self.queue_translation("Outside.\n\nOne.\n\nTwo.")
+        self.db.execute(
+            "UPDATE jobs SET options=? WHERE id='j2'",
+            (
+                json.dumps(
+                    {
+                        "section": {"id": "b2", "last_id": "b4", "title": "Capítulo"},
+                        "enable_thinking": True,
+                    }
+                ),
+            ),
+        )
+        self.http.side_effect = [openai_reply("Um."), KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            worker.run_once(self.db)
+        self.assertEqual(
+            self.db.execute("SELECT progress FROM jobs WHERE id='j2'").fetchone()[0], 1
+        )
+        self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+        self.http.side_effect = [openai_reply("Dois.")]
+        worker.run_once(self.db)
+        req = json.loads(self.http.call_args.args[0].data)
+        self.assertTrue(req["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(json.loads(req["messages"][-1]["content"])["text"], "Two.")
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT status,progress,total FROM jobs WHERE id='j2'"
+                ).fetchone()
+            ),
+            ("done", 2, 2),
+        )
+        self.assertEqual(
+            [
+                r[0]
+                for r in self.db.execute("SELECT block_id FROM changes ORDER BY rowid")
+            ],
+            ["b2", "b4"],
+        )
 
     def test_markdown_code_is_protected_across_blank_lines(self):
         path = self.root / "sample.md"

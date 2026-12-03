@@ -45,18 +45,34 @@ type document struct {
 	Mode      string             `json:"mode"`
 	Status    string             `json:"status"`
 	Blocks    []block            `json:"blocks,omitempty"`
+	Sections  []documentSection  `json:"sections,omitempty"`
 	Warnings  []string           `json:"warnings"`
 	Progress  *editorialProgress `json:"progress,omitempty"`
 }
 type job struct {
-	ID         string `json:"id"`
-	DocumentID string `json:"document_id"`
-	Kind       string `json:"kind"`
-	Status     string `json:"status"`
-	Progress   int    `json:"progress"`
-	Total      int    `json:"total"`
-	Error      string `json:"error"`
-	Model      string `json:"model"`
+	ID               string  `json:"id"`
+	DocumentID       string  `json:"document_id"`
+	Kind             string  `json:"kind"`
+	Status           string  `json:"status"`
+	Progress         int     `json:"progress"`
+	Total            int     `json:"total"`
+	Error            string  `json:"error"`
+	Model            string  `json:"model"`
+	Section          string  `json:"section,omitempty"`
+	Started          int64   `json:"started,omitempty"`
+	Segment          int     `json:"segment,omitempty"`
+	SegmentStarted   int64   `json:"segment_started,omitempty"`
+	Phase            string  `json:"phase,omitempty"`
+	Preview          string  `json:"preview,omitempty"`
+	CompletedSeconds float64 `json:"completed_seconds,omitempty"`
+	Thinking         *bool   `json:"enable_thinking,omitempty"`
+}
+
+type jobOptions struct {
+	Format      string           `json:"format,omitempty"`
+	MissingOnly bool             `json:"missing_only"`
+	Section     *documentSection `json:"section,omitempty"`
+	Thinking    *bool            `json:"enable_thinking,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -541,7 +557,17 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 		if mode == "review" {
 			kind = "review"
 		}
-		_, err = tx.Exec("INSERT INTO jobs(id,project_id,document_id,kind,status,model,options,created,updated) VALUES(?,?,?,?,'waiting_import',?,?,?,?)", randomHex(16), projectID, id, kind, model, `{"missing_only":true}`, now, now)
+		options := jobOptions{MissingOnly: true}
+		if value := r.FormValue("enable_thinking"); value != "" {
+			if !inSet(value, "true", "false") {
+				writeError(w, 400, "Opção de thinking inválida.")
+				return
+			}
+			enabled := value == "true"
+			options.Thinking = &enabled
+		}
+		rawOptions, _ := json.Marshal(options)
+		_, err = tx.Exec("INSERT INTO jobs(id,project_id,document_id,kind,status,model,options,created,updated) VALUES(?,?,?,?,'waiting_import',?,?,?,?)", randomHex(16), projectID, id, kind, model, string(rawOptions), now, now)
 		if err != nil {
 			dbError(w, err)
 			return
@@ -580,6 +606,7 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	_ = json.Unmarshal([]byte(raw), &x.Blocks)
+	_, x.Sections = documentOutline(x.Blocks)
 	_ = json.Unmarshal([]byte(warnings), &x.Warnings)
 	writeJSON(w, 200, x)
 }
@@ -841,6 +868,12 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		Model       string `json:"model"`
 		Format      string `json:"format"`
 		MissingOnly bool   `json:"missing_only"`
+		SectionID   string `json:"section_id"`
+		Range       *struct {
+			FirstID string `json:"first_id"`
+			LastID  string `json:"last_id"`
+		} `json:"range"`
+		Thinking *bool `json:"enable_thinking"`
 	}
 	if decode(r, &input) != nil || !inSet(input.Kind, "translate", "review", "export") {
 		writeError(w, 400, "invalid job kind")
@@ -859,20 +892,62 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "Este documento foi importado para revisão.")
 		return
 	}
-	if input.Kind == "review" || input.Kind == "export" {
+	options := jobOptions{Format: input.Format, MissingOnly: input.MissingOnly, Thinking: input.Thinking}
+	if input.SectionID != "" && input.Range != nil {
+		writeError(w, 400, "Escolhe uma secção ou um intervalo.")
+		return
+	}
+	if input.Kind == "export" && (input.SectionID != "" || input.Range != nil || input.Thinking != nil) {
+		writeError(w, 400, "A exportação abrange o documento inteiro.")
+		return
+	}
+	total := 0
+	if input.Kind == "review" || input.Kind == "export" || input.SectionID != "" || input.Range != nil {
 		var raw string
 		if err = s.db.QueryRow("SELECT blocks FROM documents WHERE id=?", id).Scan(&raw); err != nil {
 			dbError(w, err)
 			return
 		}
-		progress, err := countSegments(raw)
-		if err != nil {
+		var blocks []block
+		if err = json.Unmarshal([]byte(raw), &blocks); err != nil {
 			dbError(w, err)
 			return
 		}
-		if missing := progress.Total - progress.Translated; missing > 0 {
-			writeError(w, 409, fmt.Sprintf("Há %d segmentos sem tradução.", missing))
+		if input.SectionID != "" || input.Range != nil {
+			segments, sections := documentOutline(blocks)
+			if input.Range != nil {
+				options.Section = segmentRange(segments, input.Range.FirstID, input.Range.LastID)
+			} else {
+				for _, section := range sections {
+					if section.ID == input.SectionID {
+						options.Section = &section
+						break
+					}
+				}
+			}
+			if options.Section == nil {
+				writeError(w, 400, "A seleção de segmentos é inválida. Verifica os limites no documento.")
+				return
+			}
+			blocks = segments[options.Section.Index:options.Section.End]
+		}
+		progress := blockProgress(blocks)
+		if missing := progress.Total - progress.Translated; input.Kind != "translate" && missing > 0 {
+			where := "no documento"
+			if options.Section != nil {
+				where = "na seleção"
+			}
+			message := fmt.Sprintf("Faltam traduzir %d segmentos %s.", missing, where)
+			if missing == 1 {
+				message = "Falta traduzir 1 segmento " + where + "."
+			}
+			writeError(w, 409, message)
 			return
+		}
+		if input.Kind == "review" {
+			total = progress.Total - progress.Approved
+		} else if input.Kind == "translate" && options.MissingOnly {
+			total = progress.Total - progress.Translated
 		}
 	}
 	if input.Kind == "export" && !inSet(input.Format, "txt", "md", "docx") {
@@ -890,13 +965,13 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "Escolhe um modelo nas opções da tarefa ou nas definições do projeto.")
 		return
 	}
-	options, _ := json.Marshal(map[string]any{"format": input.Format, "missing_only": input.MissingOnly})
+	rawOptions, _ := json.Marshal(options)
 	jobID := randomHex(16)
 	now := time.Now().Unix()
 	// Do not queue the same operation twice from different sessions.
-	result, err := s.db.Exec(`INSERT INTO jobs(id,project_id,document_id,kind,model,options,created,updated)
-	  SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE document_id=? AND status IN ('queued','running','waiting_import') AND kind=?)`,
-		jobID, projectID, id, input.Kind, input.Model, string(options), now, now, id, input.Kind)
+	result, err := s.db.Exec(`INSERT INTO jobs(id,project_id,document_id,kind,model,options,total,created,updated)
+	  SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE document_id=? AND status IN ('queued','running','waiting_import') AND kind=?)`,
+		jobID, projectID, id, input.Kind, input.Model, string(rawOptions), total, now, now, id, input.Kind)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -917,7 +992,11 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	if !s.requireProject(w, p, projectID, false) {
 		return
 	}
-	rows, err := s.db.Query("SELECT id,document_id,kind,status,progress,total,error,model FROM jobs WHERE document_id=? ORDER BY created DESC,rowid DESC LIMIT 30", id)
+	rows, err := s.db.Query(`SELECT j.id,j.document_id,j.kind,j.status,j.progress,j.total,j.error,j.model,
+		COALESCE(a.section_title,CASE WHEN j.status='queued' THEN json_extract(j.options,'$.section.title') END,''),
+		COALESCE(a.started,0),COALESCE(a.segment,0),COALESCE(a.segment_started,0),COALESCE(a.phase,''),COALESCE(a.preview,''),COALESCE(a.completed_seconds,0),
+		COALESCE(a.thinking,CASE WHEN j.status='queued' THEN json_extract(j.options,'$.enable_thinking') END)
+		FROM jobs j LEFT JOIN job_activity a ON a.job_id=j.id WHERE j.document_id=? ORDER BY j.created DESC,j.rowid DESC LIMIT 30`, id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -926,10 +1005,17 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	out := []job{}
 	for rows.Next() {
 		var x job
-		if rows.Scan(&x.ID, &x.DocumentID, &x.Kind, &x.Status, &x.Progress, &x.Total, &x.Error, &x.Model) == nil {
-			out = append(out, x)
+		if err := rows.Scan(&x.ID, &x.DocumentID, &x.Kind, &x.Status, &x.Progress, &x.Total, &x.Error, &x.Model, &x.Section, &x.Started, &x.Segment, &x.SegmentStarted, &x.Phase, &x.Preview, &x.CompletedSeconds, &x.Thinking); err != nil {
+			dbError(w, err)
+			return
 		}
+		out = append(out, x)
 	}
+	if err := rows.Err(); err != nil {
+		dbError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, 200, out)
 }
 func (s *server) cancelJob(w http.ResponseWriter, r *http.Request, p principal) {

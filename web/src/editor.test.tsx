@@ -1,4 +1,5 @@
 import { ExportSheet } from "./ExportSheet";
+import { JobProgress } from "./JobControls";
 import { SegmentRow } from "./Segments";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -6,13 +7,14 @@ import { Drafts } from "./drafts";
 import {
   counts,
   exportName,
-  outline,
+  sectionAt,
   positionKey,
   proposal,
   storeValue,
   wordDiff,
   type Block,
   type Doc,
+  type Job,
   type Project,
 } from "./workspace";
 import { Home, ProjectView } from "./WorkspaceViews";
@@ -108,7 +110,12 @@ it("counts editorial segments, including old documents with resolved suggestions
   expect(counts(blocks)).toEqual({ total: 3, translated: 3, approved: 1, suggestions: 1 });
   expect(proposal(blocks[1])).toBeNull();
   expect(counts([{ ...base, target: "", status: "approved" }]).approved).toBe(0);
-  expect(outline([{ ...base, meta: { heading: true } }])[0].title).toBe(base.source);
+  const sections = [
+    { id: "a", title: "Introdução", index: 0, end: 2 },
+    { id: "b", title: "Método", index: 2, end: 5 },
+  ];
+  expect(sectionAt(sections, 2)?.title).toBe("Método");
+  expect(sectionAt(sections, 5)).toBeUndefined();
 });
 it("represents both complete versions of a multilingual edit while marking the changed words", () => {
   for (const [a, b] of [
@@ -168,6 +175,33 @@ const shared = {
   refresh: async () => {},
   setError: vi.fn(),
 };
+it("estimates remaining time from completed segments and suppresses an overdue estimate", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(1000 * 1000));
+  const job: Job = {
+    id: "j",
+    kind: "translate",
+    status: "running",
+    progress: 2,
+    total: 5,
+    model: "simulado",
+    error: "",
+    started: 930,
+    segment: 3,
+    segment_started: 995,
+    completed_seconds: 40,
+    phase: "generating",
+    preview: "Texto provisório",
+    enable_thinking: false,
+  };
+  const status = (fields: Partial<Job>) =>
+    renderToStaticMarkup(<JobProgress job={{ ...job, ...fields }} label="Tradução" />);
+  expect(status({})).toContain("Cerca de 55 s para terminar");
+  expect(status({ progress: 1 })).not.toContain("para terminar");
+  expect(status({ segment_started: 960 })).not.toContain("para terminar");
+  expect(status({ kind: "review" })).not.toContain("Texto provisório");
+  expect(status({ status: "cancelled" })).not.toContain("Texto provisório");
+});
 it("renders real document progress, scoped resume and read-only project actions", () => {
   storeValue(positionKey("sam"), { project: "p", doc: "d", block: "b17", number: 18 });
   const home = renderToStaticMarkup(<Home {...shared} projects={[project]} projectsOnly={false} />);

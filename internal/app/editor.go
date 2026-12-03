@@ -2,8 +2,10 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -21,11 +23,15 @@ func editableBlock(b block) bool {
 }
 
 func countSegments(raw string) (editorialProgress, error) {
-	var p editorialProgress
 	var blocks []block
 	if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
-		return p, err
+		return editorialProgress{}, err
 	}
+	return blockProgress(blocks), nil
+}
+
+func blockProgress(blocks []block) editorialProgress {
+	var p editorialProgress
 	for _, b := range blocks {
 		if !editableBlock(b) {
 			continue
@@ -43,7 +49,72 @@ func countSegments(raw string) (editorialProgress, error) {
 			}
 		}
 	}
-	return p, nil
+	return p
+}
+
+type documentSection struct {
+	ID     string `json:"id"`
+	LastID string `json:"last_id"`
+	Title  string `json:"title"`
+	Index  int    `json:"index"`
+	End    int    `json:"end"`
+}
+
+var markdownHeading = regexp.MustCompile(`^[ \t]*#{1,6}[ \t]+`)
+
+func segmentRange(segments []block, firstID, lastID string) *documentSection {
+	first := -1
+	for i, b := range segments {
+		if b.ID == firstID {
+			first = i
+		}
+		if b.ID == lastID && first >= 0 {
+			title := fmt.Sprintf("Segmentos %d–%d", first+1, i+1)
+			if first == i {
+				title = fmt.Sprintf("Segmento %d", i+1)
+			}
+			return &documentSection{ID: firstID, LastID: lastID, Title: title, Index: first, End: i + 1}
+		}
+	}
+	return nil
+}
+
+// Indices refer to editable segments, so protected code and separators never count as work.
+func documentOutline(blocks []block) ([]block, []documentSection) {
+	var segments []block
+	var sections []documentSection
+	for _, b := range blocks {
+		if !editableBlock(b) {
+			continue
+		}
+		meta, _ := b.Meta.(map[string]any)
+		prefix, _ := meta["prefix"].(string)
+		if meta["heading"] == true || markdownHeading.MatchString(prefix) {
+			title := strings.TrimSpace(markdownHeading.ReplaceAllString(b.Source, ""))
+			sections = append(sections, documentSection{ID: b.ID, Title: title, Index: len(segments)})
+		}
+		segments = append(segments, b)
+	}
+	if len(sections) == 0 {
+		for i := 0; i < len(segments); i += 20 {
+			title := "Início do documento"
+			if len(segments) > 20 {
+				title = fmt.Sprintf("Segmentos %d–%d", i+1, min(i+20, len(segments)))
+			}
+			sections = append(sections, documentSection{ID: segments[i].ID, Title: title, Index: i})
+		}
+	} else if sections[0].Index > 0 {
+		sections = append([]documentSection{{ID: segments[0].ID, Title: "Início do documento"}}, sections...)
+	}
+	for i := range sections {
+		end := len(segments)
+		if i+1 < len(sections) {
+			end = sections[i+1].Index
+		}
+		sections[i].End = end
+		sections[i].LastID = segments[end-1].ID
+	}
+	return segments, sections
 }
 
 func exportFilename(path, title, lang, format string) string {

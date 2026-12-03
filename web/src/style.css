@@ -597,7 +597,6 @@ textarea::placeholder {
 .doc-title,
 .state,
 .hints,
-.job-strip,
 .download,
 .quality > div > div,
 .language-pair {
@@ -815,8 +814,7 @@ th {
 td {
   font: 1.05rem var(--serif);
 }
-.notice,
-.job-strip {
+.notice {
   padding: 14px 16px;
   margin: 12px 0;
   background: #29251d;
@@ -835,11 +833,6 @@ td {
 }
 .error-text {
   color: var(--red);
-}
-.job-strip {
-  flex-wrap: wrap;
-  background: var(--field);
-  border-color: var(--line);
 }
 .document-workspace {
   display: flex;
@@ -1361,18 +1354,132 @@ kbd {
   align-items: center;
   flex-wrap: wrap;
 }
-.outline-select {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  font-size: 0.84rem;
-  color: var(--secondary);
-  min-width: 0;
+.task-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
 }
-.outline-select select {
-  width: min(13rem, 45vw);
+.task-choice {
+  display: grid;
+  gap: 4px;
   min-width: 0;
-  padding: 6px 8px;
+  max-width: 100%;
+  color: var(--secondary);
+  font-size: 0.84rem;
+}
+.task-choice select,
+.task-choice input {
+  min-width: 0;
+  min-height: 38px;
+  max-width: 100%;
+  padding: 6px 9px;
+}
+.scope-choice {
+  width: clamp(12rem, 23vw, 23rem);
+}
+.range-fields,
+.task-actions,
+.job-heading,
+.job-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.range-fields input {
+  width: 7rem;
+}
+.scope-help {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+.job-progress {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  margin: 12px 0;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--gold);
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+}
+.job-heading {
+  justify-content: space-between;
+}
+.job-details {
+  gap: 4px 16px;
+  font-size: 0.86rem;
+  color: var(--secondary);
+}
+.job-details:empty {
+  display: none;
+}
+.job-progress progress {
+  width: 100%;
+}
+.job-preview {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.job-preview p {
+  max-height: 5em;
+  overflow-y: auto;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  font-family: var(--serif);
+}
+.intake-task {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+}
+.intake-task legend {
+  padding: 0 0 6px;
+}
+.stack .intake-task label:has(input[type="radio"]) {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.intake-task input[type="radio"] {
+  width: auto;
+  accent-color: var(--gold);
+}
+.intake-task .task-choice {
+  justify-self: start;
+}
+@media (max-width: 620px) {
+  .task-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .task-controls .scope-choice,
+  .task-choice select {
+    width: 100%;
+  }
+  .task-controls .task-actions,
+  .task-controls .range-fields,
+  .scope-help {
+    grid-column: 1 / -1;
+  }
+  .task-actions .button {
+    flex: 1;
+    min-height: 44px;
+    padding-inline: 8px;
+  }
+  .task-actions {
+    align-items: stretch;
+  }
+  .task-controls .range-fields {
+    grid-row: 2;
+  }
 }
 .document-tools {
   margin-inline-start: auto;

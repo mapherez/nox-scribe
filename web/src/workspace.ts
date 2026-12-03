@@ -44,6 +44,8 @@ export type Block = {
   meta?: { kind?: string; heading?: boolean; prefix?: string; rich_source?: string };
 };
 export type Progress = { total: number; translated: number; approved: number; suggestions: number };
+export type DocumentSection = { id: string; title: string; index: number; end: number };
+export type Thinking = "default" | "on" | "off";
 export type Doc = {
   id: string;
   project_id: string;
@@ -52,6 +54,7 @@ export type Doc = {
   mode: string;
   status: string;
   blocks?: Block[];
+  sections?: DocumentSection[];
   warnings?: string[];
   progress?: Progress;
 };
@@ -63,6 +66,14 @@ export type Job = {
   total: number;
   error: string;
   model: string;
+  section?: string;
+  started?: number;
+  segment?: number;
+  segment_started?: number;
+  phase?: string;
+  preview?: string;
+  completed_seconds?: number;
+  enable_thinking?: boolean;
 };
 export type Version = { id: string; format: string; created: number; filename: string };
 export type Change = {
@@ -160,7 +171,14 @@ export function storeValue(key: string, value: unknown, session = false) {
     /* Storage is optional when unavailable in private browsing. */
   }
 }
-export type Position = { project: string; doc: string; block: string; number: number };
+export type Position = {
+  project: string;
+  doc: string;
+  block: string;
+  number: number;
+  section?: string;
+  range?: [number, number];
+};
 export const positionKey = (user: string, doc = "") =>
   "scribe:position:" + encodeURIComponent(user) + ":" + doc;
 export const timeLabel = (seconds: number) =>
@@ -214,31 +232,8 @@ export function wordDiff(before: string, after: string): Part[] {
   emit("same", a.slice(ae).join(""));
   return parts;
 }
-export function outline(segments: Block[]) {
-  const headings = segments.flatMap((b, i) =>
-    b.meta?.heading || /^#{1,6}\s/.test(b.meta?.prefix || "")
-      ? [{ id: b.id, title: b.source.replace(/^#{1,6}\s+/, "").trim(), index: i }]
-      : [],
-  );
-  if (headings.length) {
-    if (headings[0].index > 0)
-      headings.unshift({ id: segments[0].id, title: "Início do documento", index: 0 });
-    return headings;
-  }
-  return segments.flatMap((b, i) =>
-    i % 20 === 0
-      ? [
-          {
-            id: b.id,
-            index: i,
-            title:
-              segments.length <= 20
-                ? "Início do documento"
-                : "Segmentos " + (i + 1) + "–" + Math.min(i + 20, segments.length),
-          },
-        ]
-      : [],
-  );
+export function sectionAt(sections: DocumentSection[], index: number) {
+  return sections.find((s) => s.index <= index && index < s.end);
 }
 export function exportName(doc: Doc, lang: string, format: string, draft: boolean) {
   const encoder = new TextEncoder();

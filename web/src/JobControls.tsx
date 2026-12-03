@@ -1,0 +1,145 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Meter } from "./ui";
+import type { Job, Thinking } from "./workspace";
+
+export function ThinkingSelect({
+  value,
+  onChange,
+}: {
+  value: Thinking;
+  onChange: (value: Thinking) => void;
+}) {
+  return (
+    <label className="task-choice">
+      <span>Thinking</span>
+      <select
+        value={value}
+        title="O oMLX aplica esta opção nos modelos compatíveis."
+        onChange={(e) => onChange(e.target.value as Thinking)}
+      >
+        <option value="default">Predefinição do modelo</option>
+        <option value="on">Ativado</option>
+        <option value="off">Desativado</option>
+      </select>
+    </label>
+  );
+}
+
+function duration(seconds: number) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return s + " s";
+  if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
+  return Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min";
+}
+
+function phaseLabel(job: Job) {
+  if (job.status === "cancelled") return "Cancelada";
+  if (job.status === "done") return "Concluída";
+  if (job.status === "queued") return "Em fila";
+  if (job.phase === "waiting") return "A aguardar o modelo";
+  if (job.phase === "processing") return "O modelo está a processar";
+  if (job.phase === "generating") return job.kind === "review" ? "A rever" : "A traduzir";
+  return "A processar";
+}
+
+function estimate(job: Job, now: number) {
+  if (job.status !== "running" || job.progress < 2 || !job.completed_seconds) return 0;
+  const left = job.total - job.progress;
+  const average = job.completed_seconds / job.progress;
+  const spent = job.segment_started ? Math.max(0, now - job.segment_started) : 0;
+  if (left <= 0 || spent >= average) return 0;
+  const seconds = left * average - spent;
+  const step = seconds >= 60 ? 30 : 5;
+  return Math.ceil(seconds / step) * step;
+}
+
+export function JobProgress({
+  job,
+  label,
+  cancel,
+}: {
+  job: Job;
+  label: string;
+  cancel?: () => void;
+}) {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  const previewElement = useRef<HTMLParagraphElement>(null);
+  const following = useRef(true);
+  useLayoutEffect(() => {
+    following.current = true;
+  }, [job.id, job.segment]);
+  useLayoutEffect(() => {
+    const el = previewElement.current;
+    if (el && following.current) el.scrollTop = el.scrollHeight;
+  }, [job.id, job.segment, job.preview]);
+  const active = job.status === "running";
+  useEffect(() => {
+    if (!active || !job.started) return;
+    setNow(Date.now() / 1000);
+    const timer = setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => clearInterval(timer);
+  }, [active, job.started]);
+  const ai = job.kind === "translate" || job.kind === "review";
+  const queued = job.status === "queued";
+  const remaining = estimate(job, now);
+  return (
+    <section
+      className="job-progress"
+      aria-label={"Progresso da tarefa de " + label.toLocaleLowerCase()}
+    >
+      <div className="job-heading">
+        <strong>
+          {label}
+          {ai && " · " + (job.section || "Documento inteiro")}
+        </strong>
+        {cancel && (active || queued) && (
+          <button className="text-action" onClick={cancel}>
+            Cancelar tarefa
+          </button>
+        )}
+      </div>
+      <div className="job-details" role="status">
+        <span>
+          {phaseLabel(job)}
+          {active && !!job.segment && " · Segmento " + job.segment}
+        </span>
+        {job.total > 0 && (
+          <span>
+            Segmentos concluídos · {job.progress} de {job.total}
+          </span>
+        )}
+      </div>
+      {active && job.total > 0 && <Meter value={job.progress} total={job.total} label={label} />}
+      {ai && (
+        <div className="job-details">
+          {active && !!job.started && <span>Tempo decorrido · {duration(now - job.started)}</span>}
+          {job.status === "done" && !!job.completed_seconds && (
+            <span>
+              Tempo de processamento ·{" "}
+              {job.completed_seconds < 1 ? "<1 s" : duration(job.completed_seconds)}
+            </span>
+          )}
+          {!!remaining && <span>Cerca de {duration(remaining)} para terminar</span>}
+          {job.enable_thinking != null && (
+            <span>Thinking pedido · {job.enable_thinking ? "Ativado" : "Desativado"}</span>
+          )}
+        </div>
+      )}
+      {active && job.kind === "translate" && job.preview && (
+        <div className="job-preview">
+          <small>Tradução em curso · pré-visualização</small>
+          <p
+            dir="auto"
+            ref={previewElement}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 3;
+            }}
+          >
+            {job.preview}
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}

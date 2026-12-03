@@ -386,11 +386,159 @@ test("navigation remains usable across workspace, document and administration sc
       }
     },
   );
+  await t.test(
+    "select sections, see live progress and review a translated section of an unfinished document",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const doc = {
+          ...original,
+          sections: [
+            { id: "a", title: "Instalação", index: 0, end: 2 },
+            { id: "b", title: "Contas", index: 2, end: 4 },
+          ],
+          blocks: [
+            { id: "a", source: "Installation", target: "Instalação", status: "approved" },
+            { id: "a1", source: "Plug it in.", target: "", status: "pending" },
+            { id: "b", source: "Accounts", target: "Contas", status: "draft" },
+            { id: "b1", source: "Create a user.", target: "Cria um utilizador.", status: "edited" },
+          ],
+        };
+        const posted = [];
+        let job;
+        await page.route("**/api/documents/manual", (route) => route.fulfill({ json: doc }));
+        await page.route("**/api/documents/manual/jobs", (route) => {
+          if (route.request().method() === "POST") {
+            const body = route.request().postDataJSON();
+            posted.push(body);
+            job = {
+              id: "t1",
+              kind: body.kind,
+              section: body.section_id === "a" ? "Instalação" : "Contas",
+              enable_thinking: body.enable_thinking,
+              status: "running",
+              progress: 0,
+              total: body.kind === "review" ? 2 : 1,
+              started: Math.floor(Date.now() / 1000) - 5,
+              phase: "generating",
+              segment: body.section_id === "a" ? 2 : 3,
+              preview: body.kind === "review" ? '{"issue":true}' : "Liga",
+              model: "simulado",
+            };
+            return route.fulfill({ status: 201, json: { id: job.id } });
+          }
+          return route.fulfill({ json: job ? [job] : [] });
+        });
+        await page.route("**/api/jobs/t1/cancel", (route) => {
+          job.status = "cancelled";
+          job.preview = "";
+          return route.fulfill({ status: 204 });
+        });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+        const scope = page.getByLabel("Trabalhar em"),
+          thinking = page.getByRole("combobox", { name: "Thinking" });
+        await page.getByRole("button", { name: "Traduzir esta secção" }).waitFor();
+        assert.equal(await scope.inputValue(), "a");
+        assert.equal(await page.locator(".segment").count(), 2);
+        await scope.selectOption("");
+        assert(await page.getByRole("button", { name: "Rever documento" }).isDisabled());
+        await scope.selectOption("b");
+        await thinking.selectOption("off");
+        await page.getByRole("button", { name: "Rever esta secção" }).click();
+        await page.getByText("A rever · Segmento 3").waitFor();
+        assert.equal(posted[0].section_id, "b");
+        assert.equal(posted[0].enable_thinking, false);
+        assert.equal(await page.locator(".job-preview").count(), 0);
+        await page.getByRole("button", { name: "Cancelar tarefa" }).click();
+        await page.getByText("Cancelada", { exact: true }).waitFor();
+
+        await scope.selectOption("a");
+        await thinking.selectOption("on");
+        await page.getByRole("button", { name: "Traduzir esta secção" }).click();
+        await page.locator(".job-preview p").getByText("Liga", { exact: true }).waitFor();
+        job.preview = "Liga o cabo";
+        await page.getByText("Liga o cabo", { exact: true }).waitFor();
+        assert.equal(posted[1].section_id, "a");
+        assert.equal(posted[1].enable_thinking, true);
+        assert.equal(posted[1].missing_only, true);
+        assert.equal(await page.locator("#segment-a1 .target-preview").innerText(), "Por traduzir");
+        await capture(page, "traducao-por-seccao");
+        await page.reload();
+        await page.getByText("Liga o cabo", { exact: true }).waitFor();
+        assert.equal(await scope.inputValue(), "a");
+        doc.blocks[1] = { ...doc.blocks[1], target: "Liga o cabo.", status: "draft" };
+        Object.assign(job, { status: "done", progress: 1, completed_seconds: 4, preview: "" });
+        await page.getByText("Concluída", { exact: true }).waitFor();
+        await page.locator("#segment-a1").getByText("Liga o cabo.", { exact: true }).waitFor();
+        assert.equal(await page.locator(".job-preview").count(), 0);
+
+        await scope.selectOption("@range");
+        await page.getByLabel("Do segmento", { exact: true }).fill("4");
+        assert(await page.getByRole("button", { name: "Rever intervalo" }).isDisabled());
+        await page.getByLabel("Até ao segmento").fill("4");
+        await page.getByRole("button", { name: "Rever intervalo" }).click();
+        await page.getByRole("button", { name: "Cancelar tarefa" }).waitFor();
+        assert.deepEqual(posted[2].range, { first_id: "b1", last_id: "b1" });
+        assert.equal("section_id" in posted[2], false);
+        assert.equal("enable_thinking" in posted[2], false);
+        await page.setViewportSize({ width: 320, height: 568 });
+        assert(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+          ),
+        );
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test(
+    "import opens the section editor by default and submits thinking for an explicit full-document job",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const imports = [];
+        await page.route("**/api/projects/atlas/documents", async (route) => {
+          const req = route.request();
+          if (req.method() !== "POST") return route.fallback();
+          const form = await new Response(req.postDataBuffer(), {
+            headers: { "Content-Type": req.headers()["content-type"] },
+          }).formData();
+          imports.push(Object.fromEntries(form));
+          return route.fulfill({ status: 201, json: { id: "manual" } });
+        });
+        await page.goto(origin + "/?page=new-translation");
+        await page.getByLabel("Original em texto").fill("First.\n\nSecond.");
+        assert(await page.getByRole("radio", { name: "Escolher secções no editor" }).isChecked());
+        await page.getByRole("button", { name: "Só importar" }).click();
+        await page.getByRole("heading", { name: original.name }).waitFor();
+        assert.equal(imports[0].start, "false");
+        assert.equal("enable_thinking" in imports[0], false);
+        await page.goto(origin + "/?page=new-review");
+        await page.getByLabel("Original em texto").fill("An account.");
+        await page.getByRole("textbox", { name: /tradução.*em texto/i }).fill("Uma conta.");
+        await page.getByRole("radio", { name: "Rever o documento inteiro" }).check();
+        await page.getByRole("combobox", { name: "Thinking" }).selectOption("off");
+        await page.getByRole("button", { name: "Importar e iniciar revisão" }).click();
+        await page.getByRole("heading", { name: original.name }).waitFor();
+        assert.equal(imports[1].start, "true");
+        assert.equal(imports[1].mode, "review");
+        assert.equal(imports[1].enable_thinking, "false");
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
   await t.test("readers keep the navigation and only see authorized actions", async () => {
     const { context, page, unexpected } = await fixture(browser, false);
     try {
       await page.goto(origin + "/?project=atlas&document=report&page=reviews");
       await page.getByRole("heading", { level: 1, name: "Relatório de tradução" }).waitFor();
+      assert.equal(await page.getByRole("combobox", { name: "Thinking" }).count(), 0);
+      assert.equal(await page.getByRole("button", { name: "Rever documento" }).count(), 0);
       await layout(page);
       const nav = page.getByRole("navigation", { name: "Navegação principal" });
       await nav.getByRole("link", { name: "Colaboradores" }).click();

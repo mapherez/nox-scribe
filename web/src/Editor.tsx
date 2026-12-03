@@ -11,13 +11,14 @@ import {
 import { request, readIfChanged } from "./api";
 import { Diff, SegmentRow } from "./Segments";
 import { ExportSheet } from "./ExportSheet";
+import { JobProgress, ThinkingSelect } from "./JobControls";
 import { Drafts } from "./drafts";
 import { Icon, Meter, Modal, Notice, RouteLink, Search } from "./ui";
 import {
   counts,
   editable,
   language,
-  outline,
+  sectionAt,
   positionKey,
   readingSizeKey,
   proposal,
@@ -32,6 +33,7 @@ import {
   type Position,
   type Project,
   type Term,
+  type Thinking,
   type User,
   type Version,
 } from "./workspace";
@@ -88,6 +90,8 @@ export function Editor({
   const current = useRef<Doc | null>(null);
   const validator = useRef("");
   const [jobs, setJobs] = useState<Job[]>([]);
+  const latestJobs = useRef<Job[]>([]);
+  const lastFullRead = useRef(0);
   const [versions, setVersions] = useState<Version[]>([]);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -104,6 +108,10 @@ export function Editor({
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [terms, setTerms] = useState<Term[]>([]);
   const [model, setModel] = useState(project.model);
+  const [thinking, setThinking] = useState<Thinking>("default");
+  const [sectionId, setSectionId] = useState("");
+  const [rangeStart, setRangeStart] = useState("1");
+  const [rangeEnd, setRangeEnd] = useState("1");
   const [models, setModels] = useState<string[]>([]);
   const sizeKey = readingSizeKey(user.Subject);
   const [textSize, setTextSize] = useState(() => readStored<string>(sizeKey) || "normal");
@@ -132,37 +140,57 @@ export function Editor({
     if (doc?.name) document.title = doc.name + " · nox-scribe";
   }, [doc?.name]);
   const path = "/api/documents/" + id;
-  const refresh = useCallback(async () => {
-    const number = ++requestNumber.current,
-      epoch = drafts.epoch,
-      revision = mutation.current;
-    try {
-      const [d, j, v] = await Promise.all([
-        readIfChanged<Doc>(path, validator.current),
-        request<Job[]>(path + "/jobs"),
-        request<Version[]>(path + "/exports"),
-      ]);
-      if (!live.current || number !== requestNumber.current) return;
-      setJobs(j);
-      setVersions(v);
-      if (d && revision === mutation.current && epoch === drafts.epoch && !drafts.saving) {
-        validator.current = d.etag;
-        current.current = d.value;
-        setDoc(d.value);
+  const refresh = useCallback(
+    async (full = true) => {
+      const number = ++requestNumber.current,
+        epoch = drafts.epoch,
+        revision = mutation.current;
+      try {
+        const j = await request<Job[]>(path + "/jobs");
+        if (!live.current || number !== requestNumber.current) return;
+        const previous = latestJobs.current;
+        const changed =
+          j.length !== previous.length ||
+          j.some(
+            (job, i) =>
+              job.id !== previous[i]?.id ||
+              job.status !== previous[i]?.status ||
+              job.progress !== previous[i]?.progress,
+          );
+        if (changed || JSON.stringify(j) !== JSON.stringify(previous)) {
+          latestJobs.current = j;
+          setJobs(j);
+        }
+        if (!full && !changed && Date.now() - lastFullRead.current < 4000) return;
+        const [d, v] = await Promise.all([
+          readIfChanged<Doc>(path, validator.current),
+          request<Version[]>(path + "/exports"),
+        ]);
+        if (!live.current || number !== requestNumber.current) return;
+        lastFullRead.current = Date.now();
+        setVersions(v);
+        if (d && revision === mutation.current && epoch === drafts.epoch && !drafts.saving) {
+          validator.current = d.etag;
+          current.current = d.value;
+          setDoc(d.value);
+        }
+      } catch (err) {
+        if (live.current && number === requestNumber.current) setError((err as Error).message);
       }
-    } catch (err) {
-      if (live.current && number === requestNumber.current) setError((err as Error).message);
-    }
-  }, [path, drafts]);
+    },
+    [path, drafts],
+  );
   useEffect(() => {
     live.current = true;
     void refresh();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      if (!document.hidden) await refresh();
-      if (live.current) timer = setTimeout(poll, 4000);
+      const busy = latestJobs.current.some((j) => j.status === "running" || j.status === "queued");
+      if (!document.hidden && (busy || Date.now() - lastFullRead.current >= 4000))
+        await refresh(false);
+      if (live.current) timer = setTimeout(poll, 750);
     };
-    timer = setTimeout(poll, 4000);
+    timer = setTimeout(poll, 750);
     const visible = () => {
       if (!document.hidden) void refresh();
     };
@@ -239,17 +267,54 @@ export function Editor({
   const segments = useMemo(() => (doc?.blocks || []).filter(editable), [doc?.blocks]);
   const numbers = useMemo(() => new Map(segments.map((b, i) => [b.id, i + 1])), [segments]);
   const progress = useMemo(() => counts(segments), [segments]);
-  const sections = useMemo(() => outline(segments), [segments]);
+  const sections = doc?.sections;
+  const sectionChoices = useMemo(
+    () =>
+      (sections || []).map((s) => {
+        const p = counts(segments.slice(s.index, s.end));
+        const canReview = p.total === p.translated && p.approved < p.total;
+        let status = p.translated + "/" + p.total + " traduzidos";
+        if (p.approved === p.total) status = "Aprovada";
+        else if (canReview) status = "Pronta a rever";
+        return { ...s, progress: p, canReview, status };
+      }),
+    [sections, segments],
+  );
+  const section = sectionChoices.find((s) => s.id === sectionId);
+  const customRange = sectionId === "@range";
+  const from = Number(rangeStart),
+    to = Number(rangeEnd);
+  const validRange =
+    Number.isInteger(from) &&
+    Number.isInteger(to) &&
+    from >= 1 &&
+    from <= to &&
+    to <= segments.length;
+  const scoped = useMemo(
+    () =>
+      customRange
+        ? validRange
+          ? segments.slice(from - 1, to)
+          : []
+        : section
+          ? segments.slice(section.index, section.end)
+          : segments,
+    [segments, section, customRange, validRange, from, to],
+  );
+  const scopeProgress = useMemo(
+    () => section?.progress ?? (scoped === segments ? progress : counts(scoped)),
+    [section, scoped, segments, progress],
+  );
   const visible = useMemo(
     () =>
-      segments.filter(
+      scoped.filter(
         (b) =>
           b.id === pinnedId ||
           (matches(b, filter) &&
             (!query ||
               (b.source + " " + b.target).toLocaleLowerCase().includes(query.toLocaleLowerCase()))),
       ),
-    [segments, filter, query, pinnedId],
+    [scoped, filter, query, pinnedId],
   );
   const active = visible.find((b) => b.id === activeId) || visible[0];
   const activeNumber = active ? numbers.get(active.id) || 1 : 0;
@@ -276,13 +341,35 @@ export function Editor({
     initSelection.current = true;
     const last = readStored<Position>(positionKey(user.Subject, id));
     const lastBlock = segments.find((b) => b.id === last?.block);
+    const forReview =
+      initialPage === "reviews" ? sectionChoices.find((s) => s.canReview) : undefined;
     const first =
       (initialPage === "suggestions" ? segments.find((b) => proposal(b)) : lastBlock) ||
+      (forReview && segments[forReview.index]) ||
       segments.find((b) => b.status !== "approved") ||
       segments[0];
     shouldFocus.current = !!lastBlock || initialPage === "suggestions";
+    if (
+      initialPage !== "suggestions" &&
+      last?.section === "@range" &&
+      last.range &&
+      last.range[0] >= 1 &&
+      last.range[0] <= last.range[1] &&
+      last.range[1] <= segments.length
+    ) {
+      setRangeStart(String(last.range[0]));
+      setRangeEnd(String(last.range[1]));
+      setSectionId("@range");
+    } else if (initialPage !== "suggestions" && sections && sections.length > 1) {
+      const saved = last?.section;
+      const restored =
+        saved === "" || sections.some((s) => s.id === saved)
+          ? saved
+          : sectionAt(sections, segments.indexOf(first))?.id;
+      setSectionId(restored || "");
+    }
     setActiveId(first.id);
-  }, [segments, user.Subject, id, initialPage]);
+  }, [segments, sections, sectionChoices, user.Subject, id, initialPage]);
   useEffect(() => {
     if (!active || !initSelection.current || !activeId) return;
     const position: Position = {
@@ -290,6 +377,8 @@ export function Editor({
       doc: id,
       block: active.id,
       number: activeNumber,
+      section: sectionId,
+      range: customRange ? [from, to] : undefined,
     };
     storeValue(positionKey(user.Subject, id), position);
     storeValue(positionKey(user.Subject), position);
@@ -301,25 +390,41 @@ export function Editor({
         preventScroll: true,
       });
     }
-  }, [active?.id, activeId, activeNumber, id, project.id, user.Subject]);
+  }, [
+    active?.id,
+    activeId,
+    activeNumber,
+    id,
+    project.id,
+    user.Subject,
+    sectionId,
+    customRange,
+    from,
+    to,
+  ]);
   const openSection = (blockId: string) => {
+    setSectionId(blockId);
     setFilter("all");
     setQuery("");
-    choose(blockId, true);
+    if (blockId === "@range") {
+      setRangeStart(String(activeNumber || 1));
+      setRangeEnd(String(activeNumber || 1));
+      choose(active?.id || segments[0]?.id || "");
+    } else choose(blockId || active?.id || segments[0]?.id || "");
   };
-  const selectFilter = (f: Filter) => {
+  const selectFilter = (f: Filter, scope = scoped) => {
     setFilter(f);
-    const first = segments.find((b) => matches(b, f));
+    const first = scope.find((b) => matches(b, f));
     if (first) choose(first.id);
   };
-  const writing = async (fn: () => Promise<void>) => {
+  const writing = async (fn: () => Promise<void>, { saveDrafts = true } = {}) => {
     if (reader || lock.current) return;
     lock.current = true;
     setLocked(true);
     setError("");
     setMessage("");
     try {
-      if (!(await drafts.flush())) {
+      if (saveDrafts && !(await drafts.flush())) {
         setError("A edição ainda não foi guardada. Verifica o rascunho.");
         return;
       }
@@ -380,18 +485,22 @@ export function Editor({
     });
   }
   function start(kind: "translate" | "review" | "export", missingOnly = true) {
+    if (kind !== "export" && customRange && !validRange) return;
     void writing(async () => {
       await request(path + "/jobs", "POST", {
         kind,
         model,
         format: format || doc?.format,
         missing_only: kind === "translate" && missingOnly,
+        section_id: kind === "export" ? undefined : section?.id,
+        range:
+          kind !== "export" && customRange
+            ? { first_id: scoped[0].id, last_id: scoped[scoped.length - 1].id }
+            : undefined,
+        enable_thinking:
+          kind === "export" || thinking === "default" ? undefined : thinking === "on",
       });
-      setMessage(
-        kind === "export"
-          ? "A preparar o ficheiro para descarregar."
-          : jobLabels[kind] + " em fila.",
-      );
+      setMessage(kind === "export" ? "A preparar o ficheiro para descarregar." : "");
       await refresh();
     });
   }
@@ -404,7 +513,15 @@ export function Editor({
     )
       void decide(active, "approve");
   };
-  const running = jobs.find((j) => j.status === "running" || j.status === "queued");
+  const running =
+    jobs.find((j) => j.status === "running") || jobs.find((j) => j.status === "queued");
+  const latestTask =
+    running ||
+    (jobs[0] &&
+    ["translate", "review"].includes(jobs[0].kind) &&
+    ["done", "cancelled"].includes(jobs[0].status)
+      ? jobs[0]
+      : undefined);
   const failed = jobs.find(
     (j, i) => j.status === "failed" && !jobs.slice(0, i).some((n) => n.kind === j.kind),
   );
@@ -419,16 +536,20 @@ export function Editor({
     observer.observe(toolbar);
     return () => observer.disconnect();
   }, [ready]);
-  const missing = progress.total - progress.translated;
-  const unapproved = progress.total - progress.approved;
+  const missing = scopeProgress.total - scopeProgress.translated;
+  const unapproved = scopeProgress.total - scopeProgress.approved;
+  const scopeName = section ? "esta secção" : customRange ? "intervalo" : "documento";
   const warnings = segments.filter((b) => b.qa?.some((q) => !q.dismissed)).length;
-  const activeSection = sections.filter((s) => s.index < activeNumber).at(-1)?.id;
   const filterOptions: [Filter, string, number][] = [
-    ["all", "Todos", progress.total],
+    ["all", "Todos", scopeProgress.total],
     ["missing", "Por traduzir", missing],
     ["pending", "Por aprovar", unapproved],
-    ["suggestions", "Sugestões", progress.suggestions],
-    ["warnings", "Avisos", warnings],
+    ["suggestions", "Sugestões", scopeProgress.suggestions],
+    [
+      "warnings",
+      "Avisos",
+      scoped !== segments ? scoped.filter((b) => b.qa?.some((q) => !q.dismissed)).length : warnings,
+    ],
   ];
   const formatValue = format || doc?.format || "docx";
   const draftError = reader ? undefined : drafts.error;
@@ -437,8 +558,8 @@ export function Editor({
     if (failedDraftId) void refresh();
   }, [failedDraftId, refresh]);
   const issueBlock = segments.find((b) => b.id === draftError?.[0]);
-  const showProgress = doc?.mode === "review" || (!missing && progress.total > 0);
-  const currentCount = showProgress ? progress.approved : progress.translated;
+  const showProgress = doc?.mode === "review" || (!missing && scopeProgress.total > 0);
+  const currentCount = showProgress ? scopeProgress.approved : scopeProgress.translated;
   const recentHistory = history.filter((h) => historyFilter === "all" || h.block_id === active?.id);
   return (
     <>
@@ -549,8 +670,15 @@ export function Editor({
             )}
             {failed && (
               <Notice error>
-                <strong>{jobLabels[failed.kind]} interrompida</strong>
+                <strong>
+                  {jobLabels[failed.kind]} interrompida{failed.section && " · " + failed.section}
+                </strong>
                 <p>{failed.error}</p>
+                {failed.total > 0 && (
+                  <small>
+                    Segmentos concluídos · {failed.progress} de {failed.total}
+                  </small>
+                )}
                 {failed.kind === "import" && !reader && (
                   <button
                     className="button"
@@ -561,37 +689,117 @@ export function Editor({
                 )}
               </Notice>
             )}
-            {running && (
-              <div className="job-strip" role="status">
-                <strong>{jobLabels[running.kind]}</strong>
-                <span>
-                  {running.status === "queued"
-                    ? "Em fila"
-                    : running.total
-                      ? running.progress + " de " + running.total
-                      : "A processar…"}
-                </span>
-                {running.total > 0 && (
-                  <Meter
-                    value={running.progress}
-                    total={running.total}
-                    label={jobLabels[running.kind]}
-                  />
-                )}{" "}
-                {!reader && running.kind !== "import" && (
-                  <button
-                    className="text-action"
-                    onClick={() =>
-                      void writing(async () => {
-                        await request("/api/jobs/" + running.id + "/cancel", "POST");
-                        await refresh();
-                      })
-                    }
-                  >
-                    Cancelar tarefa
-                  </button>
+            {ready && (segments.length > 1 || !reader) && (
+              <div className="task-controls" role="group" aria-label="Trabalho no documento">
+                {segments.length > 1 && (
+                  <label className="task-choice scope-choice">
+                    <span>Trabalhar em</span>
+                    <select value={sectionId} onChange={(e) => openSection(e.target.value)}>
+                      <option value="">Documento inteiro</option>
+                      {sections && sections.length > 1 && (
+                        <optgroup label="Secções">
+                          {sectionChoices.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.title} · {s.status}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <option value="@range">Escolher intervalo…</option>
+                    </select>
+                  </label>
+                )}
+                {customRange && (
+                  <div className="range-fields">
+                    <label className="task-choice">
+                      Do segmento
+                      <input
+                        type="number"
+                        min={1}
+                        max={segments.length}
+                        value={rangeStart}
+                        onChange={(e) => setRangeStart(e.target.value)}
+                      />
+                    </label>
+                    <label className="task-choice">
+                      Até ao segmento
+                      <input
+                        type="number"
+                        min={from || 1}
+                        max={segments.length}
+                        value={rangeEnd}
+                        onChange={(e) => setRangeEnd(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+                {!reader && (
+                  <>
+                    <ThinkingSelect value={thinking} onChange={setThinking} />
+                    <div className="task-actions">
+                      {doc.mode === "translation" && (
+                        <button
+                          className="button primary"
+                          disabled={!!running || locked || !missing}
+                          title={
+                            !missing && scopeProgress.total
+                              ? "Todos os segmentos da seleção já têm tradução."
+                              : undefined
+                          }
+                          onClick={() => start("translate")}
+                        >
+                          Traduzir {scopeName}
+                        </button>
+                      )}
+                      <button
+                        className={doc.mode === "review" ? "button primary" : "button"}
+                        disabled={!!running || locked || !!missing || !unapproved}
+                        aria-describedby={missing && !running ? "scope-review-help" : undefined}
+                        onClick={() => start("review")}
+                      >
+                        Rever {scopeName}
+                      </button>
+                    </div>
+                  </>
+                )}
+                {customRange && !validRange && (
+                  <p className="scope-help" role="status">
+                    Escolhe um intervalo entre 1 e {segments.length}, pela ordem do documento.
+                  </p>
+                )}
+                {!reader && !running && missing > 0 && (
+                  <p className="scope-help" id="scope-review-help">
+                    {missing === 1
+                      ? "Falta traduzir 1 segmento"
+                      : "Faltam traduzir " + missing + " segmentos"}{" "}
+                    para poderes rever{" "}
+                    {section
+                      ? "esta secção"
+                      : customRange
+                        ? "este intervalo"
+                        : "o documento inteiro"}
+                    .
+                  </p>
                 )}
               </div>
+            )}
+            {latestTask && (
+              <JobProgress
+                job={latestTask}
+                label={jobLabels[latestTask.kind]}
+                cancel={
+                  !reader && running && running.kind !== "import"
+                    ? () =>
+                        void writing(
+                          async () => {
+                            await request("/api/jobs/" + running.id + "/cancel", "POST");
+                            await refresh();
+                          },
+                          { saveDrafts: false },
+                        )
+                    : undefined
+                }
+              />
             )}
             {ready && (
               <>
@@ -615,68 +823,27 @@ export function Editor({
                         setPinnedId("");
                         setQuery(q);
                       }}
-                      label="Pesquisar no documento"
+                      label={
+                        section
+                          ? "Pesquisar na secção"
+                          : customRange
+                            ? "Pesquisar no intervalo"
+                            : "Pesquisar no documento"
+                      }
                     />
                     <div className="progress-cell">
                       <span>
-                        {currentCount} de {progress.total}{" "}
+                        {currentCount} de {scopeProgress.total}{" "}
                         {showProgress ? "aprovados" : "traduzidos"}
                       </span>
                       <Meter
                         value={currentCount}
-                        total={progress.total}
+                        total={scopeProgress.total}
                         label="Progresso editorial"
                       />
                     </div>
                   </div>
                   <div className="editor-controls">
-                    {!reader && (
-                      <>
-                        {doc.mode === "translation" && (
-                          <button
-                            className="button"
-                            disabled={!!running || locked || !missing}
-                            title={!missing ? "Todos os segmentos já têm tradução." : undefined}
-                            onClick={() => start("translate")}
-                          >
-                            Traduzir{" "}
-                            {!missing || missing === progress.total
-                              ? "documento"
-                              : missing === 1
-                                ? "o segmento em falta"
-                                : "os " + missing + " em falta"}
-                          </button>
-                        )}
-                        <button
-                          className="button"
-                          disabled={!!running || locked || !!missing || !progress.total}
-                          title={
-                            missing
-                              ? "Traduz os segmentos em falta antes de iniciar a revisão."
-                              : undefined
-                          }
-                          onClick={() => start("review")}
-                        >
-                          {doc.mode === "review" ? "Rever documento" : "Rever tradução"}
-                        </button>
-                      </>
-                    )}
-                    <label className="outline-select">
-                      <span>Índice</span>
-                      <select
-                        aria-label="Ir para uma secção do documento"
-                        disabled={!sections.length}
-                        value={activeSection || ""}
-                        onChange={(e) => openSection(e.target.value)}
-                      >
-                        {!activeSection && <option value="">Escolher secção</option>}
-                        {sections.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
                     <div
                       className="document-tools"
                       role="group"
@@ -824,7 +991,9 @@ export function Editor({
               setFormat={setFormat}
               openFilter={(f) => {
                 setPanel(null);
-                selectFilter(f);
+                setSectionId("");
+                setQuery("");
+                selectFilter(f, segments);
               }}
               onExport={() => start("export")}
             />
@@ -946,7 +1115,7 @@ export function Editor({
               )}
               {!reader &&
                 doc.mode === "translation" &&
-                segments.some(
+                scoped.some(
                   (b) => b.target.trim() && b.status !== "approved" && b.status !== "edited",
                 ) && (
                   <button
@@ -957,7 +1126,8 @@ export function Editor({
                       start("translate", false);
                     }}
                   >
-                    Voltar a traduzir rascunhos automáticos
+                    Voltar a traduzir rascunhos{" "}
+                    {section ? "desta secção" : customRange ? "deste intervalo" : "do documento"}
                   </button>
                 )}
             </div>

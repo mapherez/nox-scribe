@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { request } from "./api";
 import { ProjectSettings } from "./ProjectSettings";
+import { ThinkingSelect } from "./JobControls";
 import { Icon, Meter, Modal, RouteLink, Search } from "./ui";
 import {
   docState,
@@ -14,6 +15,7 @@ import {
   type Navigate,
   type Position,
   type Project,
+  type Thinking,
   type User,
 } from "./workspace";
 type ErrorHandler = (s: string) => void;
@@ -364,7 +366,7 @@ export function WorkQueue({
   const list = (docs || []).filter((d) => {
     const p = d.progress || emptyProgress;
     const inQueue = review
-      ? d.mode === "review" || p.suggestions > 0 || (p.total > 0 && p.translated === p.total)
+      ? d.mode === "review" || p.suggestions > 0 || p.translated > 0
       : d.mode === "translation";
     return (
       inQueue &&
@@ -543,6 +545,8 @@ function ImportDocument({
   setError: ErrorHandler;
 }) {
   const [mode, setMode] = useState<"translation" | "review">(initialMode || "translation");
+  const [thinking, setThinking] = useState<Thinking>("default");
+  const [whole, setWhole] = useState(false);
   const [projectId, setProjectId] = useState(initialProject.id);
   const project = projects?.find((p) => p.id === projectId) || initialProject;
   const [format, setFormat] = useState<Format>("txt");
@@ -596,12 +600,8 @@ function ImportDocument({
     );
     data.set("mode", mode);
     data.set("format", format);
-    data.set(
-      "start",
-      ((e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null)?.value === "only"
-        ? "false"
-        : "true",
-    );
+    data.set("start", String(whole));
+    if (whole && thinking !== "default") data.set("enable_thinking", String(thinking === "on"));
     if (original) data.set("source_file", original);
     else data.set("source_text", source);
     if (mode === "review") {
@@ -736,16 +736,27 @@ function ImportDocument({
             {issue}
           </p>
         )}
+        <fieldset className="intake-task">
+          <legend>Depois de importar</legend>
+          <label>
+            <input type="radio" name="scope" checked={!whole} onChange={() => setWhole(false)} />{" "}
+            Escolher secções no editor
+          </label>
+          <label>
+            <input type="radio" name="scope" checked={whole} onChange={() => setWhole(true)} />
+            {mode === "review" ? "Rever o documento inteiro" : "Traduzir o documento inteiro"}
+          </label>
+          {whole && <ThinkingSelect value={thinking} onChange={setThinking} />}
+        </fieldset>
         <div className="actions">
-          <button value="start" className="button primary" disabled={busy}>
+          <button className="button primary" disabled={busy}>
             {busy
               ? "A importar…"
-              : mode === "review"
-                ? "Importar e iniciar revisão"
-                : "Importar e traduzir"}
-          </button>
-          <button value="only" className="button" disabled={busy}>
-            Só importar
+              : !whole
+                ? "Só importar"
+                : mode === "review"
+                  ? "Importar e iniciar revisão"
+                  : "Importar e traduzir"}
           </button>
         </div>
       </form>
