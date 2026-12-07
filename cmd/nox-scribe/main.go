@@ -29,6 +29,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
+	defer stopCleanup()
+	go s.RunFileCleanup(cleanupCtx)
 	httpServer := &http.Server{Addr: listenAddress(), Handler: s.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("nox-scribe listening on %s", httpServer.Addr)
 	if err = httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {

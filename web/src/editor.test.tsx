@@ -200,6 +200,10 @@ it("estimates remaining time from completed segments and suppresses an overdue e
   expect(status({ progress: 1 })).not.toContain("para terminar");
   expect(status({ segment_started: 960 })).not.toContain("para terminar");
   expect(status({ kind: "review" })).not.toContain("Texto provisório");
+  expect(status({ kind: "review", phase: "review_compact" })).toContain(
+    "A pedir apenas as correções",
+  );
+  expect(status({ kind: "review", phase: "review_part_2_3" })).toContain("Excerto 2 de 3");
   expect(status({ status: "cancelled" })).not.toContain("Texto provisório");
 });
 it("renders real document progress, scoped resume and read-only project actions", () => {
@@ -219,7 +223,13 @@ it("renders real document progress, scoped resume and read-only project actions"
 });
 
 it("renders an editable translation and a word-level proposal at the normal segment entry point", () => {
-  const callbacks = { choose: vi.fn(), edit: vi.fn(), decide: async () => {}, showMemory: vi.fn() };
+  const callbacks = {
+    choose: vi.fn(),
+    edit: vi.fn(),
+    decide: async () => {},
+    showMemory: vi.fn(),
+    saveExcerpt: vi.fn(),
+  };
   const props = {
     ...callbacks,
     project,

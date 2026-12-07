@@ -57,6 +57,7 @@ const sections = [
   "Memórias",
   "Colaboradores",
   "Definições",
+  "Lixo",
 ];
 
 async function fixture(browser, owner = true) {
@@ -80,6 +81,7 @@ async function fixture(browser, owner = true) {
       const file = assets.get(path);
       if (file) return route.fulfill(file);
       if (path === "/favicon.ico") return route.fulfill({ status: 204 });
+      if (path === "/api/trash") return route.fulfill({ json: [] });
       if (path === "/api/me")
         return route.fulfill({
           json: {
@@ -235,81 +237,86 @@ test("navigation remains usable across workspace, document and administration sc
     ],
   });
   t.after(() => browser.close());
-  await t.test("desktop rail and left drawer link directly to the same eight screens", async () => {
-    const { context, page, unexpected } = await fixture(browser);
-    try {
-      await page.goto(origin + "/?page=people");
-      await page.getByText("Leonor Silva", { exact: true }).waitFor();
-      for (const [width, height] of [
-        [1440, 900],
-        [1024, 760],
-        [961, 640],
-        [960, 640],
-        [844, 390],
-        [768, 640],
-        [760, 640],
-        [390, 844],
-        [320, 568],
-      ]) {
-        await page.setViewportSize({ width, height });
-        await page.reload();
+  await t.test(
+    "desktop rail and left drawer link directly to the same workspace screens",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        await page.goto(origin + "/?page=people");
         await page.getByText("Leonor Silva", { exact: true }).waitFor();
-        await layout(page);
-        if (width === 1440) await capture(page, "colaboradores-desktop");
-        if (width === 390) {
-          await capture(page, "colaboradores-telemovel");
-          await openNavigation(page);
-          await capture(page, "menu-telemovel");
-          await page.keyboard.press("Escape");
-          await closed(page);
+        for (const [width, height] of [
+          [1440, 900],
+          [1024, 760],
+          [961, 640],
+          [960, 640],
+          [844, 390],
+          [768, 640],
+          [760, 640],
+          [390, 844],
+          [320, 568],
+        ]) {
+          await page.setViewportSize({ width, height });
+          await page.reload();
+          await page.getByText("Leonor Silva", { exact: true }).waitFor();
+          await layout(page);
+          if (width === 1440) await capture(page, "colaboradores-desktop");
+          if (width === 390) {
+            await capture(page, "colaboradores-telemovel");
+            await openNavigation(page);
+            await capture(page, "menu-telemovel");
+            await page.keyboard.press("Escape");
+            await closed(page);
+          }
         }
-      }
-      const nav = page.getByRole("navigation", { name: "Navegação principal" });
-      for (const [index, heading] of [
-        "Área de trabalho",
-        "Projetos",
-        "Tradução",
-        "Revisão",
-        "Glossários",
-        "Memórias de tradução",
-        "Colaboradores",
-        "Definições",
-      ].entries()) {
-        await follow(page, sections[index]);
-        await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
-        assert.equal(
-          await page.locator("#primary-navigation [aria-current=page]").getAttribute("aria-label"),
-          sections[index],
-        );
+        const nav = page.getByRole("navigation", { name: "Navegação principal" });
+        for (const [index, heading] of [
+          "Área de trabalho",
+          "Projetos",
+          "Tradução",
+          "Revisão",
+          "Glossários",
+          "Memórias de tradução",
+          "Colaboradores",
+          "Definições",
+        ].entries()) {
+          await follow(page, sections[index]);
+          await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
+          assert.equal(
+            await page
+              .locator("#primary-navigation [aria-current=page]")
+              .getAttribute("aria-label"),
+            sections[index],
+          );
+          await layout(page);
+        }
+        await page.getByLabel("Tamanho do texto no editor").selectOption("large");
+        const model = page.getByLabel("Modelo predefinido");
+        await model.fill("modelo-equipa");
+        await page.getByRole("button", { name: "Guardar modelo" }).click();
+        await page.getByText("Modelo predefinido guardado.").waitFor();
+        await page.reload();
+        assert.equal(await model.inputValue(), "modelo-equipa");
+        await follow(page, "Tradução");
+        await page.getByRole("link", { name: /Guia de instalação/ }).click();
+        await page.getByRole("heading", { level: 1, name: "Guia de instalação" }).waitFor();
+        assert.equal(await page.locator(".document-workspace").getAttribute("data-size"), "large");
         await layout(page);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await layout(page);
+        await capture(page, "editor-desktop");
+        await page.getByRole("button", { name: "Histórico", exact: true }).click();
+        await page.getByRole("dialog", { name: "Histórico de alterações" }).waitFor();
+        await page.keyboard.press("Escape");
+        await nav.getByRole("link", { name: "Colaboradores" }).click();
+        await page.goBack();
+        await page.getByRole("heading", { level: 1, name: "Guia de instalação" }).waitFor();
+        assert.equal(await nav.locator("[aria-current=page]").innerText(), "Tradução");
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
       }
-      await page.getByLabel("Tamanho do texto no editor").selectOption("large");
-      const model = page.getByLabel("Modelo predefinido");
-      await model.fill("modelo-equipa");
-      await page.getByRole("button", { name: "Guardar modelo" }).click();
-      await page.getByText("Modelo predefinido guardado.").waitFor();
-      await page.reload();
-      assert.equal(await model.inputValue(), "modelo-equipa");
-      await follow(page, "Tradução");
-      await page.getByRole("link", { name: /Guia de instalação/ }).click();
-      await page.getByRole("heading", { level: 1, name: "Guia de instalação" }).waitFor();
-      assert.equal(await page.locator(".document-workspace").getAttribute("data-size"), "large");
-      await layout(page);
-      await page.setViewportSize({ width: 1440, height: 900 });
-      await layout(page);
-      await capture(page, "editor-desktop");
-      await page.getByRole("button", { name: "Histórico", exact: true }).click();
-      await page.getByRole("dialog", { name: "Histórico de alterações" }).waitFor();
-      await page.keyboard.press("Escape");
-      await nav.getByRole("link", { name: "Colaboradores" }).click();
-      await page.goBack();
-      await page.getByRole("heading", { level: 1, name: "Guia de instalação" }).waitFor();
-      assert.equal(await nav.locator("[aria-current=page]").innerText(), "Tradução");
-      assert.deepEqual(unexpected, []);
-    } finally {
-      await context.close();
-    }
-  });
+    },
+  );
   await t.test(
     "drawer closes on Escape, backdrop and Back, restores focus and stays coherent across breakpoints",
     async () => {
@@ -526,6 +533,330 @@ test("navigation remains usable across workspace, document and administration sc
         assert.equal(imports[1].start, "true");
         assert.equal(imports[1].mode, "review");
         assert.equal(imports[1].enable_thinking, "false");
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test("delete, restore and permanently delete from the mobile workspace", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const item = { kind: "document", id: "manual", name: original.name, created: 1795824000 };
+      let state = "active";
+      await page.route("**/api/projects/atlas/documents", (route) =>
+        route.fulfill({ json: state === "active" ? [original] : [] }),
+      );
+      await page.route("**/api/trash", (route) =>
+        route.fulfill({ json: state === "trash" ? [item] : [] }),
+      );
+      await page.route("**/api/trash/document/manual", (route) => {
+        const m = route.request().method();
+        if (m === "GET")
+          return route.fulfill({ json: { ...item, files: 1, counts: { document: 1 } } });
+        assert.equal(state, m === "POST" ? "active" : "trash");
+        state = m === "POST" ? "trash" : "gone";
+        return route.fulfill({ status: 204 });
+      });
+      await page.route("**/api/trash/document/manual/restore", (route) => {
+        state = "active";
+        return route.fulfill({ status: 204 });
+      });
+      const move = async () => {
+        await page.goto(origin + "/?project=atlas");
+        await page.getByRole("button", { name: "Eliminar " + original.name, exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: "Mover para o Lixo" });
+        await dialog.getByText("Ficheiros incluídos · 1").waitFor();
+        await capture(page, "eliminar-documento-telemovel");
+        await dialog.getByRole("button", { name: "Mover para o Lixo" }).click();
+        await page.getByRole("button", { name: "Abrir Lixo" }).click();
+        await page.getByRole("heading", { name: "Lixo" }).waitFor();
+      };
+      await move();
+      await page.getByRole("button", { name: "Restaurar", exact: true }).waitFor();
+      await capture(page, "lixo-telemovel");
+      await page.getByRole("button", { name: "Restaurar", exact: true }).click();
+      await page.getByText("O Lixo está vazio.").waitFor();
+      await move();
+      await page.getByRole("button", { name: "Eliminar definitivamente" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Cancelar" }).click();
+      assert.equal(state, "trash");
+      await page.getByRole("button", { name: "Eliminar definitivamente" }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: "Eliminar definitivamente" })
+        .click();
+      await page.getByText("O Lixo está vazio.").waitFor();
+      assert.equal(state, "gone");
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+  await t.test(
+    "project memory checkboxes reflect the destination and confirm reversible changes",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      const shared = new Set(["editorial"]);
+      let reject = false,
+        release;
+      let pending;
+      function hold() {
+        pending = new Promise((resolve) => {
+          release = resolve;
+        });
+      }
+      const mutations = [];
+      try {
+        await page.route("**/api/projects/atlas/resources", (route) =>
+          route.fulfill({
+            json: {
+              memories: ["project-atlas"],
+              glossaries: [],
+              names: { memories: [], glossaries: [] },
+            },
+          }),
+        );
+        await page.route("**/api/memories", (route) =>
+          route.fulfill({
+            json: [
+              { id: "editorial", name: "Editorial" },
+              { id: "manuals", name: "Manuais" },
+            ],
+          }),
+        );
+        await page.route("**/api/memories/project-atlas/entries?**", (route) => {
+          const dest = new URL(route.request().url()).searchParams.get("destination");
+          return route.fulfill({
+            json: [
+              {
+                id: "e1",
+                source: "Contents",
+                target: "Índice",
+                source_lang: "en",
+                target_lang: "pt",
+                origin_document: "manual",
+                ...(dest ? { promoted: shared.has(dest) } : {}),
+              },
+            ],
+          });
+        });
+        await page.route("**/promotions/e1", async (route) => {
+          const dest = new URL(route.request().url()).pathname.split("/")[3];
+          const method = route.request().method();
+          mutations.push([method, dest]);
+          if (reject) {
+            reject = false;
+            return route.fulfill({ status: 503, json: { error: "unavailable" } });
+          }
+          await pending;
+          if (method === "PUT") shared.add(dest);
+          else shared.delete(dest);
+          return route.fulfill({ json: { promoted: shared.has(dest) } });
+        });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.goto(origin + "/?project=atlas&page=project-resources");
+        const section = page.getByRole("region", {
+          name: "Partilhar entradas da memória do projeto",
+        });
+        const select = section.getByRole("combobox");
+        const box = section.getByRole("checkbox");
+        await box.waitFor();
+        assert(await box.isDisabled());
+        await select.selectOption("editorial");
+        await section.locator("input:checked").waitFor();
+        await box.hover();
+        await section.getByRole("tooltip").filter({ hasText: "Retirar de «Editorial»" }).waitFor();
+        await box.focus();
+        await box.press("Escape");
+        await section.getByRole("tooltip").waitFor({ state: "hidden" });
+        hold();
+        await box.press("Space");
+        await section.getByText("A retirar…", { exact: true }).waitFor();
+        assert(await box.isChecked());
+        release();
+        await section.getByText("Retirada de «Editorial».", { exact: true }).waitFor();
+        assert(!(await box.isChecked()));
+        await select.selectOption("manuals");
+        await section
+          .getByRole("checkbox", { name: "Partilhar «Contents» em «Manuais»" })
+          .waitFor();
+        const emulation = await context.newCDPSession(page);
+        await emulation.send("Emulation.setTouchEmulationEnabled", {
+          enabled: true,
+          maxTouchPoints: 1,
+        });
+        async function tapCheckbox() {
+          await box.scrollIntoViewIfNeeded();
+          const rect = await box.boundingBox();
+          await emulation.send("Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: [{ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }],
+          });
+          await emulation.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        }
+        reject = true;
+        await tapCheckbox();
+        await section
+          .getByText("Não foi possível confirmar a alteração. Tenta novamente.")
+          .waitFor();
+        assert(!(await box.isChecked()));
+        hold();
+        await tapCheckbox();
+        await section.getByText("A guardar…", { exact: true }).waitFor();
+        release();
+        await section.getByText("Guardada em «Manuais».", { exact: true }).waitFor();
+        assert(await box.isChecked());
+        await capture(page, "partilhar-traducao-telemovel");
+        await page.reload();
+        await section.locator("input:checked").waitFor();
+        assert.equal(await select.inputValue(), "manuals");
+        await select.selectOption("editorial");
+        await section
+          .getByRole("checkbox", { name: "Partilhar «Contents» em «Editorial»" })
+          .waitFor();
+        assert(!(await box.isChecked()));
+        assert.deepEqual(mutations, [
+          ["DELETE", "editorial"],
+          ["PUT", "manuals"],
+          ["PUT", "manuals"],
+        ]);
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+
+  await t.test("undo shows the scope and preserves later edits on mobile", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    let restored = false,
+      attempts = 0;
+    try {
+      await page.route("**/api/documents/manual/undo", (route) =>
+        route.fulfill({
+          json: [
+            {
+              id: "review",
+              kind: "review",
+              section: "Introdução",
+              status: "done",
+              created: 1795824001,
+            },
+            {
+              id: "tr",
+              kind: "translate",
+              section: "Capítulo 1",
+              status: "cancelled",
+              created: 1795824000,
+            },
+          ],
+        }),
+      );
+      await page.route("**/api/documents/manual/undo/review", (route) =>
+        route.fulfill({
+          json: { available: 0, protected: 0, cleared: 0, restored: 1, token: "already" },
+        }),
+      );
+      await page.route("**/api/documents/manual/undo/tr", (route) => {
+        if (route.request().method() === "POST") {
+          assert.equal(route.request().postDataJSON().token, attempts === 0 ? "old" : "fresh");
+          if (++attempts === 1)
+            return route.fulfill({
+              status: 409,
+              json: { error: "O documento mudou. Confirma a pré-visualização atualizada." },
+            });
+          restored = true;
+          return route.fulfill({ json: { restored: 1 } });
+        }
+        const available = restored ? 0 : attempts === 0 ? 2 : 1;
+        return route.fulfill({
+          json: {
+            available,
+            cleared: available,
+            protected: attempts ? 1 : 0,
+            protected_examples: attempts ? [2] : [],
+            restored: restored ? 1 : 0,
+            token: attempts ? "fresh" : "old",
+          },
+        });
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+      const open = page.getByRole("button", { name: "Anular tradução ou revisão…" });
+      await open.click();
+      const dlg = page.getByRole("dialog", { name: "Anular tradução ou revisão" });
+      await dlg.getByText("Tarefa já anulada.").waitFor();
+      await dlg.getByLabel("Tarefa a anular").selectOption("tr");
+      await dlg.getByText("2 segmentos voltam a ficar por traduzir.").waitFor();
+      await dlg.getByRole("button", { name: "Cancelar" }).click();
+      assert.equal(attempts, 0);
+      await open.click();
+      await dlg.getByLabel("Tarefa a anular").selectOption("tr");
+      const submit = dlg.getByRole("button", { name: "Anular tradução", exact: true });
+      await submit.click();
+      await dlg.getByText("1 segmento a repor").waitFor();
+      await dlg.getByText("Segmento 2", { exact: true }).waitFor();
+      await submit.click();
+      await dlg.getByRole("status").filter({ hasText: "1 segmento reposto." }).waitFor();
+      assert.equal(attempts, 2);
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  await t.test(
+    "saving a bilingual excerpt is explicit, reversible before saving and independent of approval",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      const entries = [];
+      try {
+        await page.route("**/api/documents/manual/blocks/s1/memory", (route) => {
+          if (route.request().method() === "GET")
+            return route.fulfill({
+              json: entries.map((e) => ({ ...e, name: "Atlas", exact: false, id: "entry" })),
+            });
+          const data = route.request().postDataJSON();
+          assert.equal(data.base_target, "Guia de instalação");
+          const exists = entries.length > 0;
+          if (!exists) entries.push({ source: data.source, target: data.target });
+          return route.fulfill({ json: { id: "entry", state: exists ? "existing" : "created" } });
+        });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+        const open = page.getByRole("button", { name: "Guardar na memória…" });
+        await open.click();
+        const dlg = page.getByRole("dialog", { name: "Guardar na memória do projeto" });
+        await dlg.getByRole("button", { name: "Guardar segmento inteiro" }).waitFor();
+        await dlg.getByRole("button", { name: "Cancelar" }).click();
+        assert.equal(entries.length, 0);
+        await open.click();
+        const source = dlg.getByRole("textbox", { name: "Original" }),
+          target = dlg.getByRole("textbox", { name: "Tradução" });
+        await source.focus();
+        await source.press("Home");
+        await source.press("Shift+End");
+        await source.evaluate((el) => {
+          el.setSelectionRange(0, 12);
+          el.dispatchEvent(new Event("select", { bubbles: true }));
+          document.dispatchEvent(new Event("selectionchange"));
+        });
+        await dlg.getByRole("button", { name: "Usar seleção" }).first().click();
+        assert.equal(await source.inputValue(), "Installation");
+        await target.fill("estranho");
+        const save = dlg.getByRole("button", { name: "Guardar excerto" });
+        assert(await save.isDisabled());
+        await target.fill("instalação");
+        await save.click();
+        await page.getByText("Excerto guardado na memória do projeto.", { exact: true }).waitFor();
+        assert.deepEqual(entries, [{ source: "Installation", target: "instalação" }]);
+        await page.getByRole("button", { name: "Memória", exact: true }).click();
+        const memory = page.getByRole("dialog", { name: "Memória de tradução" });
+        await memory.getByText("instalação", { exact: true }).waitFor();
+        await memory.getByRole("button", { name: "Copiar tradução" }).waitFor();
+        assert.equal(await memory.getByRole("button", { name: "Usar no rascunho" }).count(), 0);
         assert.deepEqual(unexpected, []);
       } finally {
         await context.close();

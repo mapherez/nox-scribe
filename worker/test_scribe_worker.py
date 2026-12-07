@@ -56,12 +56,17 @@ class WorkerTests(unittest.TestCase):
         CREATE TABLE jobs(id TEXT, project_id TEXT, document_id TEXT, kind TEXT, status TEXT, progress INTEGER, total INTEGER, error TEXT, model TEXT, options TEXT, created INTEGER, updated INTEGER);
         CREATE TABLE job_activity(job_id TEXT PRIMARY KEY, section_title TEXT NOT NULL, thinking INTEGER, started INTEGER NOT NULL, segment INTEGER DEFAULT 0, segment_started INTEGER DEFAULT 0, phase TEXT DEFAULT '', preview TEXT DEFAULT '', completed_seconds REAL DEFAULT 0);
         CREATE TRIGGER clear_job_preview AFTER UPDATE OF status ON jobs WHEN NEW.status != 'running' BEGIN UPDATE job_activity SET segment=0,segment_started=0,phase='',preview='' WHERE job_id=NEW.id; END;
+        CREATE TABLE glossaries(id TEXT);
+        CREATE VIEW live_glossaries AS SELECT * FROM glossaries;
+        CREATE VIEW live_memories AS SELECT * FROM memories;
+        CREATE VIEW live_entries AS SELECT * FROM memory_entries;
         CREATE TABLE glossary_terms(source TEXT, target TEXT, alternatives TEXT, mode TEXT, glossary_id TEXT);
         CREATE TABLE project_glossaries(project_id TEXT, glossary_id TEXT);
         CREATE TABLE memories(id TEXT, name TEXT);
         CREATE TABLE project_memories(project_id TEXT, memory_id TEXT);
         CREATE TABLE memory_entries(id TEXT, memory_id TEXT, source_lang TEXT, target_lang TEXT, source_hash TEXT, source TEXT, target TEXT, origin_document TEXT, created INTEGER);
         CREATE TABLE exports(id TEXT, document_id TEXT, format TEXT, path TEXT, created INTEGER);
+        CREATE TABLE job_effects(job_id TEXT,block_id TEXT,before_state TEXT,after_state TEXT,change_id INTEGER,undone INTEGER DEFAULT 0,PRIMARY KEY(job_id,block_id));
         CREATE TABLE changes(document_id TEXT,block_id TEXT,actor TEXT,action TEXT,before_text TEXT,after_text TEXT,created INTEGER);
         """)
         self.db.execute(
@@ -190,6 +195,20 @@ class WorkerTests(unittest.TestCase):
             self.db.execute("SELECT blocks FROM documents").fetchone()[0]
         )
         self.assertEqual(reviewed[0]["suggestion"]["proposed"], "Olá, {name}. 42")
+        records = self.db.execute(
+            "SELECT j.kind,e.before_state,e.after_state FROM job_effects e JOIN jobs j ON j.id=e.job_id WHERE e.block_id=? ORDER BY change_id",
+            (reviewed[0]["id"],),
+        ).fetchall()
+        self.assertEqual([r["kind"] for r in records], ["translate", "review"])
+        self.assertEqual(json.loads(records[0]["before_state"])["target"], "")
+        self.assertEqual(
+            json.loads(records[0]["after_state"]),
+            json.loads(records[1]["before_state"]),
+        )
+        self.assertEqual(
+            json.loads(records[1]["after_state"])["suggestion"],
+            reviewed[0]["suggestion"],
+        )
         self.db.execute(
             "INSERT INTO jobs VALUES('j3','p','d','export','queued',0,0,'','','{\"format\":\"txt\"}',3,3)"
         )
@@ -241,6 +260,192 @@ class WorkerTests(unittest.TestCase):
         job = self.db.execute("SELECT status,error FROM jobs").fetchone()
         self.assertEqual(job[0], "failed")
         self.assertIn("estruturas diferentes", job[1])
+
+    def queue_review(self, source, target, thinking=True):
+        self.add_document(mode="review", source=source, target=target)
+        self.assertTrue(worker.run_once(self.db))
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock',?,2,2)",
+            (json.dumps({"enable_thinking": thinking}),),
+        )
+
+    def test_review_retries_length_with_precise_edits_and_preserves_the_base(self):
+        target = "Um <b>livro</b> e uma casa."
+        self.queue_review("A book and a house.", target)
+
+        def compact(request, timeout):
+            payload = json.loads(request.data)
+            self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertIn("unique substring", payload["messages"][0]["content"])
+            prompt = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(prompt["translation"], target)
+            self.assertNotIn("previous", prompt["context"])
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT phase,preview FROM job_activity WHERE job_id='review'"
+                ).fetchone()[:],
+                ("review_compact", ""),
+            )
+            return openai_reply(
+                json.dumps(
+                    {
+                        "issue": True,
+                        "edits": [
+                            {"before": "uma casa", "after": "uma moradia"},
+                            {"before": "livro", "after": "volume"},
+                        ],
+                    }
+                )
+            )
+
+        def respond(request, timeout):
+            if self.http.call_count == 1:
+                return EventStream(
+                    frame({"content": '{"issue":true'}),
+                    frame(finish="length"),
+                    "[DONE]",
+                )
+            return compact(request, timeout)
+
+        self.http.side_effect = respond
+        self.assertTrue(worker.run_once(self.db))
+        block = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )[0]
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status,progress,total FROM jobs WHERE id='review'"
+            ).fetchone()[:],
+            ("done", 1, 1),
+        )
+        self.assertEqual(block["target"], target)
+        self.assertEqual(block["suggestion"]["base_target"], target)
+        self.assertEqual(
+            block["suggestion"]["proposed"], "Um <b>volume</b> e uma moradia."
+        )
+
+    def test_review_parts_preserve_spacing_progress_and_thinking(self):
+        self.queue_review("One. Two. Three.", "Um.  Dois. Três.", thinking=False)
+        requests = []
+
+        def completion(request, timeout):
+            payload = json.loads(request.data)
+            prompt = json.loads(payload["messages"][-1]["content"])
+            requests.append((prompt["source"], prompt["translation"]))
+            self.assertEqual(
+                payload["chat_template_kwargs"], {"enable_thinking": False}
+            )
+            phase, preview = self.db.execute(
+                "SELECT phase,preview FROM job_activity WHERE job_id='review'"
+            ).fetchone()
+            self.assertEqual(preview, "")
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT progress FROM jobs WHERE id='review'"
+                ).fetchone()[0],
+                0,
+            )
+            if len(requests) <= 2:
+                return openai_reply("truncated", finish_reason="length")
+            self.assertEqual(phase, f"review_part_{len(requests) - 2}_3")
+            if prompt["translation"] == "Dois.":
+                return openai_reply(
+                    '{"issue":true,"explanation":"Pontuação","proposed":"Dois!"}'
+                )
+            return openai_reply('{"issue":false}')
+
+        self.http.side_effect = completion
+        worker.run_once(self.db)
+        self.assertEqual(
+            requests[2:], [("One.", "Um."), ("Two.", "Dois."), ("Three.", "Três.")]
+        )
+        block = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )[0]
+        self.assertEqual(block["suggestion"]["proposed"], "Um.  Dois! Três.")
+        self.assertEqual(block["target"], "Um.  Dois. Três.")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT progress,total,status FROM jobs WHERE id='review'"
+            ).fetchone()[:],
+            (1, 1, "done"),
+        )
+
+    def test_review_failure_in_last_part_discards_partial_suggestion(self):
+        self.queue_review("Hello.\n\nOne. Two.", "Olá.\n\nUm. Dois.", thinking=False)
+        self.http.side_effect = [
+            openai_reply('{"issue":false}'),
+            openai_reply("cut", "length"),
+            openai_reply("cut", "length"),
+            openai_reply('{"issue":true,"proposed":"Uma."}'),
+            openai_reply("cut", "length"),
+        ]
+        worker.run_once(self.db)
+        status, progress, error = self.db.execute(
+            "SELECT status,progress,error FROM jobs WHERE id='review'"
+        ).fetchone()
+        self.assertEqual((status, progress), ("failed", 1))
+        self.assertIn("Segmento 2/2", error)
+        self.assertIn("tokens de saída", error)
+        self.assertNotIn("Thinking", error)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(blocks[0]["status"], "reviewed")
+        self.assertEqual(blocks[-1]["target"], "Um. Dois.")
+        self.assertEqual(blocks[-1]["status"], "pending")
+        self.assertFalse(blocks[-1].get("suggestion"))
+
+    def test_review_recovery_respects_boundaries_and_reports_input_limit(self):
+        self.assertEqual(worker.review_parts("One. Two.", "Uma frase."), [])
+        self.assertEqual(worker.review_parts("One. Two.", "<b>Um. Dois.</b>"), [])
+        self.queue_review("One. Two.", "Uma frase.")
+        self.http.side_effect = lambda request, timeout: io.BytesIO(
+            b'{"error":{"code":"context_length_exceeded"}}'
+        )
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 2)
+        error = self.db.execute("SELECT error FROM jobs WHERE id='review'").fetchone()[
+            0
+        ]
+        self.assertIn("Segmento 1/1", error)
+        self.assertIn("janela de contexto", error)
+
+    def test_cancelling_review_during_recovery_stops_before_next_request(self):
+        self.queue_review("One. Two.", "Um. Dois.")
+
+        def cancel(request, timeout):
+            self.db.execute("UPDATE jobs SET status='cancelled' WHERE id='review'")
+            return openai_reply("truncated", "length")
+
+        self.http.side_effect = cancel
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 1)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status,progress FROM jobs WHERE id='review'"
+            ).fetchone()[:],
+            ("cancelled", 0),
+        )
+        block = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )[0]
+        self.assertEqual(block["target"], "Um. Dois.")
+        self.assertFalse(block.get("suggestion"))
+
+    def test_compact_edits_must_be_unique_and_non_overlapping(self):
+        for target, edits in [
+            ("uma uma", [{"before": "uma", "after": "a"}]),
+            (
+                "casa",
+                [{"before": "casa", "after": "lar"}, {"before": "asa", "after": "ave"}],
+            ),
+            ("casa", [{"before": "outro", "after": "lar"}]),
+        ]:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                worker.review_suggestion(
+                    json.dumps({"issue": True, "edits": edits}), target, True
+                )
 
     def test_limit_retries_preserve_emphasis_and_never_save_partial_output(self):
         attempts = []

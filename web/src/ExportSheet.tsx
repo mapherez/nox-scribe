@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { DeleteItem } from "./Trash";
 import { Icon, Notice } from "./ui";
 import {
   formatName,
@@ -22,6 +24,7 @@ export function ExportSheet({
   formatValue,
   setFormat,
   openFilter,
+  onDeleted,
   onExport,
 }: {
   doc: Doc;
@@ -36,8 +39,10 @@ export function ExportSheet({
   formatValue: string;
   setFormat: (value: string) => void;
   openFilter: (filter: "missing" | "pending" | "suggestions" | "warnings") => void;
+  onDeleted?: () => void;
   onExport: () => void;
 }) {
+  const [removed, setRemoved] = useState("");
   const missing = progress.total - progress.translated,
     unapproved = progress.total - progress.approved;
   return (
@@ -110,14 +115,28 @@ export function ExportSheet({
         </>
       )}
       <h3>Ficheiros disponíveis</h3>
+      {removed && <p role="status">{removed} foi movido para o Lixo.</p>}
       {versions.map((v) => (
-        <a className="download" key={v.id} href={"/api/exports/" + v.id}>
-          <Icon name="download" />
-          <span>
-            {v.filename}
-            <small>{timeLabel(v.created)}</small>
-          </span>
-        </a>
+        <div className="trash-row" key={v.id}>
+          <a className="download" href={"/api/exports/" + v.id}>
+            <Icon name="download" />
+            <span>
+              {v.filename}
+              <small>{timeLabel(v.created)}</small>
+            </span>
+          </a>
+          {!reader && (
+            <DeleteItem
+              kind="export"
+              id={v.id}
+              name={v.filename}
+              done={() => {
+                setRemoved(v.filename);
+                onDeleted?.();
+              }}
+            />
+          )}
+        </div>
       ))}
       {!versions.length && <p className="muted">Ainda não há exportações deste documento.</p>}
     </div>

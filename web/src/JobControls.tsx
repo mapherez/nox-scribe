@@ -36,6 +36,10 @@ function phaseLabel(job: Job) {
   if (job.status === "cancelled") return "Cancelada";
   if (job.status === "done") return "Concluída";
   if (job.status === "queued") return "Em fila";
+  if (job.phase === "review_compact")
+    return "Limite de tokens atingido · A pedir apenas as correções";
+  const part = /^review_part_(\d+)_(\d+)$/.exec(job.phase || "");
+  if (part) return "A rever por partes · Excerto " + part[1] + " de " + part[2];
   if (job.phase === "waiting") return "A aguardar o modelo";
   if (job.phase === "processing") return "O modelo está a processar";
   if (job.phase === "generating") return job.kind === "review" ? "A rever" : "A traduzir";

@@ -114,7 +114,7 @@ func TestEditorDecisionsAndPermissions(t *testing.T) {
 	patch(owner, "b", `{"action":"edit","target":"stale","base_target":"B"}`, 409)
 	patch(owner, "a", `{"action":"approve","target":"A 42"}`, 200)
 	patch(owner, "a", `{"action":"approve","target":"A 42"}`, 200)
-	memoryCount(1)
+	memoryCount(0)
 	if p := readList(reader)[0].Progress; p.Approved != 1 || p.Suggestions != 0 {
 		t.Fatalf("resolved summary %+v", p)
 	}

@@ -1,3 +1,4 @@
+import { DeleteItem } from "./Trash";
 import { useEffect, useState, type FormEvent } from "react";
 import { request } from "./api";
 import { Icon, Modal, Notice, Search } from "./ui";
@@ -168,6 +169,16 @@ export function Resources({
           <div className="section-head">
             <h2>{current.name}</h2>
             <div className="actions">
+              <DeleteItem
+                kind={glossary ? "glossary" : "memory"}
+                id={id}
+                name={current.name}
+                done={() => {
+                  setId("");
+                  setEntries([]);
+                  setRevision((v) => v + 1);
+                }}
+              />
               <Search
                 value={query}
                 onChange={setQuery}
@@ -187,11 +198,11 @@ export function Resources({
                   <th>Original{project && " · " + language(project.source_lang)}</th>
                   <th>Tradução{project && " · " + language(project.target_lang)}</th>
                   <th>{glossary ? "Regra" : "Línguas"}</th>
-                  {glossary && (
+                  {
                     <th>
                       <span className="sr-only">Ações</span>
                     </th>
-                  )}
+                  }
                 </tr>
               </thead>
               <tbody>
@@ -223,7 +234,7 @@ export function Resources({
                         <small>Alternativas: {e.alternatives.join(", ")}</small>
                       )}
                     </td>
-                    {glossary && (
+                    {glossary ? (
                       <td>
                         <button
                           className="text-action"
@@ -239,6 +250,15 @@ export function Resources({
                         >
                           Remover
                         </button>
+                      </td>
+                    ) : (
+                      <td>
+                        <DeleteItem
+                          kind="entry"
+                          id={e.id}
+                          name={e.source}
+                          done={() => setRevision((v) => v + 1)}
+                        />
                       </td>
                     )}
                   </tr>
@@ -266,7 +286,7 @@ export function Resources({
                   ? "Sem resultados para esta pesquisa."
                   : glossary
                     ? "Este glossário ainda não tem termos."
-                    : "Promove traduções aprovadas nos recursos do projeto para preencher esta memória."}
+                    : "Em Recursos associados, escolhe as entradas do projeto que queres partilhar nesta memória."}
             </p>
           )}
         </>
@@ -275,7 +295,7 @@ export function Resources({
         <p className="empty">
           {glossary
             ? "Cria um glossário para reunir a tua terminologia."
-            : "Cria uma memória para reutilizar traduções aprovadas entre projetos."}
+            : "Cria uma memória para reutilizar excertos guardados entre projetos."}
         </p>
       )}
       {dialog && (

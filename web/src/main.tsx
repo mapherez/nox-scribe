@@ -7,6 +7,7 @@ import { Home, NewWork, ProjectView, WorkQueue } from "./WorkspaceViews";
 import { Brand, currentDestination, Notice, Shell } from "./ui";
 import { People, Settings } from "./Administration";
 import { routeHref, type Doc, type Navigate, type Project, type User } from "./workspace";
+import { Trash, TrashFeedback } from "./Trash";
 import "./style.css";
 
 function useLocation(guard: LeaveGuard) {
@@ -73,6 +74,8 @@ export function App() {
   const guard: LeaveGuard = useRef(null);
   const { projectId, docId, page, navigate, menuOpen, openMenu, closeMenu } = useLocation(guard);
   const [user, setUser] = useState<User | null>(null);
+  const [trashRevision, setTrashRevision] = useState(0);
+  const [trashMessage, setTrashMessage] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [projects, setProjects] = useState<Project[]>([]);
@@ -131,7 +134,7 @@ export function App() {
       alive = false;
       clearTimeout(timer);
     };
-  }, [user, docId, projectId, page]);
+  }, [user, docId, projectId, page, trashRevision]);
   const logout = (choose = false) => {
     void (async () => {
       try {
@@ -155,6 +158,7 @@ export function App() {
       memories: "Memórias de tradução",
       people: "Colaboradores",
       settings: "Definições",
+      trash: "Lixo",
     };
     document.title = (project?.name || labels[active]) + " · nox-scribe";
   }, [active, project?.name, docId]);
@@ -183,82 +187,109 @@ export function App() {
     );
   }
   return (
-    <Shell
-      active={active}
-      user={user}
-      navigate={navigate}
-      menuOpen={menuOpen}
-      openMenu={openMenu}
-      closeMenu={closeMenu}
+    <TrashFeedback.Provider
+      value={(message) => {
+        setTrashMessage(message);
+        setTrashRevision((n) => n + 1);
+      }}
     >
-      {error && (
-        <Notice error onClose={() => setError("")}>
-          {error}
-        </Notice>
-      )}
-      {project && docId ? (
-        <Editor
-          key={user.Subject + ":" + docId}
-          user={user}
-          id={docId}
-          project={project}
-          initialPage={page}
-          navigate={navigate}
-          guard={guard}
-        />
-      ) : project ? (
-        <ProjectView
-          key={project.id}
-          project={project}
-          docs={docs}
-          user={user}
-          navigate={navigate}
-          page={page}
-          refresh={refresh}
-          setError={setError}
-        />
-      ) : projectId || docId ? (
-        <div className="empty">
-          <p>Este projeto não está disponível.</p>
-          <button className="button" onClick={() => navigate(undefined, undefined, "projects")}>
-            Ver projetos
-          </button>
-        </div>
-      ) : page === "new-translation" || page === "new-review" ? (
-        <NewWork
-          key={page}
-          mode={page === "new-review" ? "review" : "translation"}
-          projects={projects}
-          navigate={navigate}
-          setError={setError}
-        />
-      ) : active === "translations" || active === "reviews" ? (
-        <WorkQueue
-          key={active}
-          mode={active === "reviews" ? "review" : "translation"}
-          projects={projects}
-          docs={docs}
-          navigate={navigate}
-          user={user}
-        />
-      ) : active === "people" ? (
-        <People user={user} projects={projects} />
-      ) : active === "settings" ? (
-        <Settings user={user} logout={logout} />
-      ) : active === "glossaries" || active === "memories" ? (
-        <Resources key={active} kind={active} setError={setError} projects={projects} />
-      ) : (
-        <Home
-          user={user}
-          projects={projects}
-          docs={docs}
-          navigate={navigate}
-          refresh={refresh}
-          setError={setError}
-          projectsOnly={active === "projects"}
-        />
-      )}
-    </Shell>
+      <Shell
+        active={active}
+        user={user}
+        navigate={navigate}
+        menuOpen={menuOpen}
+        openMenu={openMenu}
+        closeMenu={closeMenu}
+      >
+        {error && (
+          <Notice error onClose={() => setError("")}>
+            {error}
+          </Notice>
+        )}
+        {trashMessage && (
+          <div className="trash-feedback">
+            <Notice onClose={() => setTrashMessage("")}>
+              <span role="status">{trashMessage}</span>{" "}
+              {active !== "trash" && (
+                <button
+                  className="text-action"
+                  onClick={() => {
+                    setTrashMessage("");
+                    navigate(undefined, undefined, "trash");
+                  }}
+                >
+                  Abrir Lixo
+                </button>
+              )}
+            </Notice>
+          </div>
+        )}
+        {project && docId ? (
+          <Editor
+            key={user.Subject + ":" + docId}
+            user={user}
+            id={docId}
+            project={project}
+            initialPage={page}
+            navigate={navigate}
+            guard={guard}
+          />
+        ) : project ? (
+          <ProjectView
+            key={project.id}
+            project={project}
+            docs={docs}
+            user={user}
+            navigate={navigate}
+            page={page}
+            refresh={refresh}
+            setError={setError}
+          />
+        ) : projectId || docId ? (
+          <div className="empty">
+            <p>Este projeto não está disponível.</p>
+            <button className="button" onClick={() => navigate(undefined, undefined, "projects")}>
+              Ver projetos
+            </button>
+          </div>
+        ) : page === "new-translation" || page === "new-review" ? (
+          <NewWork
+            key={page}
+            mode={page === "new-review" ? "review" : "translation"}
+            projects={projects}
+            navigate={navigate}
+            setError={setError}
+          />
+        ) : active === "translations" || active === "reviews" ? (
+          <WorkQueue
+            key={active}
+            mode={active === "reviews" ? "review" : "translation"}
+            projects={projects}
+            docs={docs}
+            navigate={navigate}
+            user={user}
+          />
+        ) : active === "trash" ? (
+          <Trash refresh={refresh} />
+        ) : active === "people" ? (
+          <People user={user} projects={projects} />
+        ) : active === "settings" ? (
+          <Settings user={user} logout={logout} />
+        ) : active === "glossaries" || active === "memories" ? (
+          <Resources key={active} kind={active} setError={setError} projects={projects} />
+        ) : (
+          <Home
+            user={user}
+            projects={projects}
+            docs={docs}
+            navigate={navigate}
+            refresh={refresh}
+            setError={setError}
+            projectsOnly={active === "projects"}
+          />
+        )}
+      </Shell>
+    </TrashFeedback.Provider>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

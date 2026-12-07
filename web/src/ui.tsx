@@ -20,8 +20,10 @@ export type IconName =
   | "menu"
   | "collapse"
   | "people"
+  | "trash"
   | "settings"
   | "translate"
+  | "undo"
   | "history"
   | "memory"
   | "warning"
@@ -44,8 +46,10 @@ const paths: Record<IconName, string> = {
   collapse: "M3 4h18v16H3z M9 4v16m8-11-3 3 3 3",
   people:
     "M16 21v-2a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v2 M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M16 3a4 4 0 0 1 0 8 M17 14a5 5 0 0 1 4 5v2",
+  trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
   settings: "M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10 M10 3v6m4 0v6M7 15v6",
   translate: "M2 5h12M8 2v3m4 0c-.6 5-4 9-9 12m2-9c1 3 4 5 7 7m1 6 4-11 5 11m-7-4h5",
+  undo: "M9 5 3 11l6 6 M4 11h10a6 6 0 0 1 6 6v2",
   history: "M3 4v6h6 M4 10a9 9 0 1 1 0 6 M12 7v6l4 2",
   memory: "M3 6c0-5 18-5 18 0s-18 5-18 0zm0 0v12c0 5 18 5 18 0V6M3 12c0 5 18 5 18 0",
   warning: "M12 3 2 21h20z M12 9v5m0 3v1",
@@ -90,6 +94,7 @@ const destinations = [
   ["memories", "Memórias", "memory"],
   ["people", "Colaboradores", "people"],
   ["settings", "Definições", "settings"],
+  ["trash", "Lixo", "trash"],
 ] as const;
 export type Destination = (typeof destinations)[number][0];
 export function currentDestination(
@@ -338,7 +343,14 @@ export function Modal({
         onClose();
       }}
       onClick={(e) => {
-        if (e.target === ref.current && e.clientX < ref.current.getBoundingClientRect().left)
+        if (e.target !== ref.current) return;
+        const box = ref.current.getBoundingClientRect();
+        if (
+          e.clientX < box.left ||
+          e.clientX > box.right ||
+          e.clientY < box.top ||
+          e.clientY > box.bottom
+        )
           onClose();
       }}
     >

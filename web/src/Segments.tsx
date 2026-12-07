@@ -105,6 +105,8 @@ export function SegmentRow({
   edit,
   decide,
   showMemory,
+  saveExcerpt,
+  excerptNotice,
 }: {
   b: Block;
   selected: boolean;
@@ -118,6 +120,8 @@ export function SegmentRow({
   edit: (b: Block, v: string) => void;
   decide: (b: Block, action: string, extra?: Record<string, unknown>) => Promise<void>;
   showMemory: () => void;
+  saveExcerpt: () => void;
+  excerptNotice?: string;
 }) {
   const [editingProposal, setEditingProposal] = useState(false);
   const [dismiss, setDismiss] = useState<number | null>(null);
@@ -237,6 +241,28 @@ export function SegmentRow({
             )}
           </div>
         )}
+        {selected && !reader && (
+          <button
+            type="button"
+            className="button excerpt-open"
+            disabled={locked || !value.trim() || preview}
+            title={
+              preview
+                ? "Resolve a proposta para escolheres o texto a guardar."
+                : "Escolher um excerto do original e da tradução para reutilizar."
+            }
+            onClick={saveExcerpt}
+          >
+            <Icon name="memory" />
+            Guardar na memória…
+          </button>
+        )}
+        {selected && excerptNotice && (
+          <p className="excerpt-success" role="status">
+            <Icon name="check" />
+            {excerptNotice}
+          </p>
+        )}
         {selected && !!related.length && (
           <div className="hints">
             <Icon name="book" />
@@ -246,7 +272,7 @@ export function SegmentRow({
         )}
         {selected && !!b.memory?.length && (
           <button className="text-action" onClick={showMemory}>
-            Memória · {b.memory.length} correspondências
+            Ver correspondências na memória
           </button>
         )}
         {selected && !!b.qa?.length && (

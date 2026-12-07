@@ -41,6 +41,10 @@ func openDB(dataDir string) (*sql.DB, error) {
 		`CREATE TABLE IF NOT EXISTS memory_entries (id TEXT PRIMARY KEY, memory_id TEXT NOT NULL, source_lang TEXT NOT NULL, target_lang TEXT NOT NULL, source_hash TEXT NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, origin_document TEXT NOT NULL, created INTEGER NOT NULL, FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE)`,
 		`CREATE INDEX IF NOT EXISTS memory_lookup ON memory_entries(memory_id,source_lang,target_lang,source_hash)`,
 		`CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, document_id TEXT NOT NULL, format TEXT NOT NULL, path TEXT NOT NULL, created INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS job_effects(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, block_id TEXT NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL, change_id INTEGER NOT NULL, undone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job_id,block_id))`,
+		`CREATE INDEX IF NOT EXISTS job_effects_by_change ON job_effects(change_id)`,
+		`CREATE INDEX IF NOT EXISTS changes_by_block ON changes(document_id,block_id,id)`,
+		trashSchema,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			db.Close()

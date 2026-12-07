@@ -1,3 +1,5 @@
+import { ProjectMemoryEntries } from "./ProjectMemoryEntries";
+import { DeleteItem } from "./Trash";
 import { useEffect, useState } from "react";
 import { request } from "./api";
 import type { Project, User, Named } from "./workspace";
@@ -23,11 +25,7 @@ export function ProjectSettings({
     glossaries: [],
     memories: [],
   });
-  const [projectEntries, setProjectEntries] = useState<
-    { id: string; source: string; target: string }[]
-  >([]);
-  const [promoteTo, setPromoteTo] = useState("");
-  const [projectSearch, setProjectSearch] = useState("");
+  const localMemory = attached.memories.includes("project-" + project.id);
   const [revision, setRevision] = useState(0);
   const refresh = () => setRevision((v) => v + 1);
   useEffect(() => {
@@ -67,22 +65,6 @@ export function ProjectSettings({
       live = false;
     };
   }, [section, project.id, user.Owner, revision]);
-  useEffect(() => {
-    let live = true;
-    if (section === "resources" && user.Owner)
-      request<typeof projectEntries>(
-        "/api/memories/project-" + project.id + "/entries?q=" + encodeURIComponent(projectSearch),
-      )
-        .then((list) => {
-          if (live) setProjectEntries(list);
-        })
-        .catch((err) => {
-          if (live) setError(err.message);
-        });
-    return () => {
-      live = false;
-    };
-  }, [section, user.Owner, project.id, projectSearch, revision]);
   const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -131,50 +113,21 @@ export function ProjectSettings({
               {m.name}
             </label>
           ))}
-          <p className="muted">A memória deste projeto é sempre utilizada.</p>
-          {user.Owner && (
-            <>
-              <h3>Promover traduções aprovadas</h3>
-              <input
-                aria-label="Pesquisar traduções aprovadas"
-                placeholder="Pesquisar no projeto"
-                value={projectSearch}
-                onChange={(e) => setProjectSearch(e.target.value)}
-              />
-              <select
-                aria-label="Memória partilhada"
-                value={promoteTo}
-                onChange={(e) => setPromoteTo(e.target.value)}
-              >
-                <option value="">Escolhe uma memória partilhada</option>
-                {memories.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-              {projectEntries.slice(0, 20).map((entry) => (
-                <div className="entry" key={entry.id}>
-                  <strong>{entry.source}</strong>
-                  <span>{entry.target}</span>
-                  <button
-                    disabled={!promoteTo}
-                    onClick={async () => {
-                      try {
-                        await request(`/api/memories/${promoteTo}/entries`, "POST", {
-                          entry_id: entry.id,
-                        });
-                        setNotice("Tradução adicionada à memória partilhada.");
-                      } catch (e) {
-                        setError((e as Error).message);
-                      }
-                    }}
-                  >
-                    Promover
-                  </button>
-                </div>
-              ))}
-            </>
+          {localMemory && (
+            <div className="trash-row">
+              <strong>Memória do projeto</strong>
+              {user.Owner && (
+                <DeleteItem
+                  kind="memory"
+                  id={"project-" + project.id}
+                  name={project.name + " — projeto"}
+                  done={refresh}
+                />
+              )}
+            </div>
+          )}
+          {user.Owner && localMemory && (
+            <ProjectMemoryEntries key={project.id} project={project.id} memories={memories} />
           )}
         </section>
       ) : (

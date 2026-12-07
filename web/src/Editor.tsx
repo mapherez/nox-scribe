@@ -1,3 +1,6 @@
+import { MemoryExcerpt, SegmentMemory } from "./MemoryExcerpt";
+import { UndoTask } from "./UndoTask";
+import { DeleteItem } from "./Trash";
 import {
   useCallback,
   useEffect,
@@ -39,7 +42,7 @@ import {
 } from "./workspace";
 
 type Filter = "all" | "missing" | "pending" | "suggestions" | "warnings";
-type Panel = "export" | "history" | "glossary" | "memory" | "options" | null;
+type Panel = "undo" | "export" | "history" | "glossary" | "memory" | "options" | null;
 export type LeaveGuard = MutableRefObject<(() => Promise<boolean>) | null>;
 const jobLabels: Record<string, string> = {
   import: "Importação",
@@ -51,6 +54,9 @@ const changeLabels: Record<string, string> = {
   edit: "Editou a tradução",
   approve: "Aprovou o segmento",
   ai_translate: "Tradução automática",
+  ai_review: "Revisão automática",
+  undo_translate: "Anulou a tradução automática",
+  undo_review: "Anulou a revisão automática",
   apply_suggestion: "Aplicou a proposta",
   accept_suggestion: "Aplicou e aprovou a proposta",
   reject_suggestion: "Manteve a sua versão",
@@ -102,6 +108,8 @@ export function Editor({
   );
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>(null);
+  const [excerptNotice, setExcerptNotice] = useState<{ id: string; text: string } | null>(null);
+  const [excerpt, setExcerpt] = useState<{ block: Block; number: number } | null>(null);
   const [resourceQuery, setResourceQuery] = useState("");
   const [history, setHistory] = useState<Change[]>([]);
   const [historyFilter, setHistoryFilter] = useState<"all" | "segment">("segment");
@@ -621,6 +629,15 @@ export function Editor({
                           ? "Alterações por guardar"
                           : "Guardado"}
                 </span>
+                {!reader && (
+                  <DeleteItem
+                    kind="document"
+                    id={id}
+                    name={doc.name}
+                    before={() => drafts.flush()}
+                    done={() => navigate(project.id)}
+                  />
+                )}
                 <button className="button" onClick={() => setPanel("export")}>
                   <Icon name="download" />
                   {reader ? "Versões" : "Exportar"}
@@ -759,6 +776,20 @@ export function Editor({
                       >
                         Rever {scopeName}
                       </button>
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={!!running || locked}
+                        title={
+                          running
+                            ? "Aguarda que a tarefa termine."
+                            : "Ver as traduções e revisões que podes anular neste documento."
+                        }
+                        onClick={() => void writing(async () => setPanel("undo"))}
+                      >
+                        <Icon name="undo" />
+                        {doc.mode === "review" ? "Anular revisão…" : "Anular tradução ou revisão…"}
+                      </button>
                     </div>
                   </>
                 )}
@@ -888,6 +919,15 @@ export function Editor({
                     edit={edit}
                     decide={decide}
                     showMemory={() => setPanel("memory")}
+                    excerptNotice={excerptNotice?.id === b.id ? excerptNotice.text : ""}
+                    saveExcerpt={() =>
+                      void writing(async () => {
+                        setExcerptNotice(null);
+                        const saved = current.current?.blocks?.find((item) => item.id === b.id);
+                        if (saved && saved.target.trim())
+                          setExcerpt({ block: saved, number: numbers.get(saved.id) || 0 });
+                      })
+                    }
                   />
                 ))}
                 {!visible.length && (
@@ -958,7 +998,30 @@ export function Editor({
           </>
         )}
       </div>
-      {panel && doc && (
+      {excerpt && doc && !reader && (
+        <MemoryExcerpt
+          block={excerpt.block}
+          number={excerpt.number}
+          docx={doc.format === "docx"}
+          path={path}
+          close={() => setExcerpt(null)}
+          done={(text) => {
+            setExcerptNotice({ id: excerpt.block.id, text });
+            setExcerpt(null);
+          }}
+        />
+      )}
+      {panel === "undo" && doc && !reader && (
+        <UndoTask
+          path={path}
+          close={() => setPanel(null)}
+          onRestored={async () => {
+            mutation.current++;
+            await refresh();
+          }}
+        />
+      )}
+      {panel && panel !== "undo" && doc && (
         <Modal
           title={
             {
@@ -995,6 +1058,7 @@ export function Editor({
                 setQuery("");
                 selectFilter(f, segments);
               }}
+              onDeleted={() => void refresh()}
               onExport={() => start("export")}
             />
           )}
@@ -1058,26 +1122,19 @@ export function Editor({
           {panel === "memory" && (
             <>
               <p className="muted">Correspondências para o segmento {activeNumber || "atual"}</p>
-              {active?.memory?.map((m) => (
-                <div className="reference-entry" key={m.id}>
-                  <strong>{m.target}</strong>
-                  <small>{m.name}</small>
-                  {!reader && (
-                    <button
-                      className="text-action"
-                      onClick={() => {
-                        edit(active, m.target);
-
-                        setPanel(null);
-                      }}
-                    >
-                      Usar no rascunho
-                    </button>
-                  )}
-                </div>
-              ))}
-              {!active?.memory?.length && (
-                <p className="empty">Sem correspondências para este segmento.</p>
+              {active && (
+                <SegmentMemory
+                  key={active.id}
+                  path={path + "/blocks/" + encodeURIComponent(active.id) + "/memory"}
+                  apply={
+                    reader
+                      ? undefined
+                      : (text) => {
+                          edit(active, text);
+                          setPanel(null);
+                        }
+                  }
+                />
               )}
             </>
           )}

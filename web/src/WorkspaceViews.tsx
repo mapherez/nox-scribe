@@ -1,3 +1,4 @@
+import { DeleteItem } from "./Trash";
 import { useState, type FormEvent } from "react";
 import { request } from "./api";
 import { ProjectSettings } from "./ProjectSettings";
@@ -105,6 +106,7 @@ export function Home({
   docs,
   navigate,
   refresh,
+  setError,
   projectsOnly,
 }: Common & { projectsOnly: boolean }) {
   const [create, setCreate] = useState(false);
@@ -183,15 +185,25 @@ export function Home({
         {projects.map((p) => {
           const n = docs?.filter((d) => d.project_id === p.id).length;
           return (
-            <button key={p.id} className="list-link" onClick={() => navigate(p.id)}>
-              <Icon name="folder" />
-              <strong>{p.name}</strong>
-              <span>
-                {language(p.source_lang)} → {language(p.target_lang)}
-              </span>
-              <span>{n === undefined ? "" : n === 1 ? "1 documento" : n + " documentos"}</span>
-              <Icon name="chevron" />
-            </button>
+            <div className="deletable-row" key={p.id}>
+              <button className="list-link" onClick={() => navigate(p.id)}>
+                <Icon name="folder" />
+                <strong>{p.name}</strong>
+                <span>
+                  {language(p.source_lang)} → {language(p.target_lang)}
+                </span>
+                <span>{n === undefined ? "" : n === 1 ? "1 documento" : n + " documentos"}</span>
+                <Icon name="chevron" />
+              </button>
+              {user.Owner && (
+                <DeleteItem
+                  kind="project"
+                  id={p.id}
+                  name={p.name}
+                  done={() => void refresh().catch((e) => setError(e.message))}
+                />
+              )}
+            </div>
           );
         })}
         {!projects.length && (
@@ -241,15 +253,28 @@ export function ProjectView({
             {language(project.source_lang)} → {language(project.target_lang)}
           </p>
         </div>
-        {project.role !== "reader" && (
-          <button
-            className="button primary"
-            onClick={() => navigate(project.id, undefined, "new-document")}
-          >
-            <Icon name="plus" />
-            Novo documento
-          </button>
-        )}
+        <div className="actions">
+          {user.Owner && (
+            <DeleteItem
+              kind="project"
+              id={project.id}
+              name={project.name}
+              done={() => {
+                navigate(undefined, undefined, "projects");
+                void refresh().catch((e) => setError(e.message));
+              }}
+            />
+          )}
+          {project.role !== "reader" && (
+            <button
+              className="button primary"
+              onClick={() => navigate(project.id, undefined, "new-document")}
+            >
+              <Icon name="plus" />
+              Novo documento
+            </button>
+          )}
+        </div>
       </header>
       <nav className="tabs" aria-label="Áreas do projeto">
         {tabs.map(([id, n]) => (
@@ -285,7 +310,12 @@ export function ProjectView({
               <span>Progresso</span>
             </div>
             {list.map((d) => (
-              <DocumentRow key={d.id} doc={d} navigate={navigate} />
+              <div className="deletable-row" key={d.id}>
+                <DocumentRow doc={d} navigate={navigate} />
+                {project.role !== "reader" && (
+                  <DeleteItem kind="document" id={d.id} name={d.name} />
+                )}
+              </div>
             ))}
           </div>
           {!list.length && (

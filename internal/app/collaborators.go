@@ -49,7 +49,7 @@ func (s *server) me(w http.ResponseWriter, r *http.Request, p principal) {
 
 func (s *server) listCollaborators(w http.ResponseWriter, r *http.Request, p principal) {
 	query := `SELECT c.email,c.name,c.last_access,m.project_id,m.role FROM collaborators c
-		LEFT JOIN members m ON m.email=c.email`
+		LEFT JOIN members m ON m.email=c.email AND m.project_id IN (SELECT id FROM live_projects)`
 	var args []any
 	if !p.Owner {
 		query += ` WHERE m.project_id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?))

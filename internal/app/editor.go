@@ -139,7 +139,7 @@ func (s *server) projectTerms(w http.ResponseWriter, r *http.Request, p principa
 	if !s.requireProject(w, p, id, false) {
 		return
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.source,t.target,t.mode,g.name FROM glossary_terms t JOIN project_glossaries a ON a.glossary_id=t.glossary_id JOIN glossaries g ON g.id=t.glossary_id WHERE a.project_id=? ORDER BY t.source,g.name`, id)
+	rows, err := s.db.Query(`SELECT t.id,t.source,t.target,t.mode,g.name FROM glossary_terms t JOIN project_glossaries a ON a.glossary_id=t.glossary_id JOIN live_glossaries g ON g.id=t.glossary_id WHERE a.project_id=? ORDER BY t.source,g.name`, id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -173,13 +173,13 @@ func (s *server) termExample(w http.ResponseWriter, r *http.Request, p principal
 		writeError(w, 404, "Termo indisponível.")
 		return
 	}
-	query := `SELECT d.name,d.blocks FROM documents d JOIN project_glossaries g ON g.project_id=d.project_id WHERE g.glossary_id=?`
+	query := `SELECT d.name,d.blocks FROM live_documents d JOIN project_glossaries g ON g.project_id=d.project_id WHERE g.glossary_id=?`
 	args := []any{glossary}
 	if !p.Owner {
 		query += " AND d.project_id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?))"
 		args = append(args, p.Subject, p.Email)
 	}
-	rows, err := s.db.QueryContext(r.Context(), query+" ORDER BY d.created DESC,d.rowid DESC", args...)
+	rows, err := s.db.QueryContext(r.Context(), query+" ORDER BY d.created DESC,d.seq DESC", args...)
 	if err != nil {
 		dbError(w, err)
 		return

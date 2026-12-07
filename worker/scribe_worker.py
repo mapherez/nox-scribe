@@ -339,7 +339,7 @@ def editable_block(block: dict) -> bool:
 
 def relevant_terms(db: sqlite3.Connection, project_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT source,target,alternatives,mode FROM glossary_terms WHERE glossary_id IN (SELECT glossary_id FROM project_glossaries WHERE project_id=?)",
+        "SELECT source,target,alternatives,mode FROM glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)",
         (project_id,),
     )
     return [dict(row) for row in rows]
@@ -349,7 +349,7 @@ def memory_matches(
     db: sqlite3.Connection, project_id: str, source: str, src_lang: str, dst_lang: str
 ) -> list[dict]:
     rows = db.execute(
-        """SELECT e.id,e.source,e.target,e.origin_document,m.name FROM memory_entries e JOIN memories m ON m.id=e.memory_id
+        """SELECT e.id,e.source,e.target,e.origin_document,m.name FROM live_entries e JOIN live_memories m ON m.id=e.memory_id
         WHERE e.memory_id IN (SELECT memory_id FROM project_memories WHERE project_id=?)
           AND e.source_lang=? AND e.target_lang=? AND e.source_hash=? ORDER BY e.created DESC LIMIT 20""",
         (project_id, src_lang, dst_lang, normalized_hash(source)),
@@ -428,6 +428,10 @@ class CompletionLimitError(ValueError):
     """The input or output did not fit in one completion."""
 
 
+class ContextLimitError(CompletionLimitError):
+    """The provider rejected the size of the input context."""
+
+
 def completion_error(body: object, status: int | None = None) -> Exception:
     detail = (
         (body.get("error") or body.get("detail")) if isinstance(body, dict) else None
@@ -435,10 +439,16 @@ def completion_error(body: object, status: int | None = None) -> Exception:
     code = detail.get("code") if isinstance(detail, dict) else None
     message = detail.get("message") if isinstance(detail, dict) else detail
     label = f"oMLX HTTP {status}" if status else "oMLX"
+    if code == "context_length_exceeded" or (
+        isinstance(message, str) and "prompt is too long" in message.lower()
+    ):
+        return ContextLimitError(
+            message
+            if isinstance(message, str) and message
+            else "O pedido excedeu a janela de contexto do modelo."
+        )
     if not isinstance(message, str) or not message.strip():
         return RuntimeError(f"{label} devolveu um erro sem descrição.")
-    if code == "context_length_exceeded" or "prompt is too long" in message.lower():
-        return CompletionLimitError(message)
     return RuntimeError(f"{label}: {message[:800]}")
 
 
@@ -682,12 +692,194 @@ def translate_text(
     return translate(text, context)
 
 
+def review_parts(source: str, target: str) -> list[tuple[str, str, str]]:
+    """Use corresponding breaks in both texts. Keep the target separators verbatim."""
+
+    def boundaries(text, pattern):
+        result = []
+        depth = 0
+        start = 0
+        for match in re.finditer(pattern, text):
+            preceding = text[start : match.start()]
+            depth += len(re.findall(r"<[bi]>", preceding)) - len(
+                re.findall(r"</[bi]>", preceding)
+            )
+            result.append(match.span() if depth == 0 else None)
+            start = match.end()
+        return result
+
+    # Prefer paragraphs/lines. Never cut open emphasis or guess a word-level alignment.
+    for pattern in (
+        r"(?<=\S)[^\S\n]*\n\s*(?=\S)",
+        r"(?<=[.!?。！？])\s+(?=\S)|(?<=[。！？])(?=[^\s<])",
+    ):
+        left = boundaries(source, pattern)
+        right = boundaries(target, pattern)
+        if len(left) != len(right):
+            continue
+        aligned = [(src, dst) for src, dst in zip(left, right) if src and dst]
+        if not aligned:
+            continue
+        count = len(aligned) + 1
+        groups = min(4, count)
+        pieces = []
+        src_start = dst_start = 0
+        for i in range(1, groups):
+            cut = (i * count // groups) - 1
+            (src_end, src_next), (dst_end, dst_next) = aligned[cut]
+            pieces.append(
+                (
+                    source[src_start:src_end],
+                    target[dst_start:dst_end],
+                    target[dst_end:dst_next],
+                )
+            )
+            src_start, dst_start = src_next, dst_next
+        pieces.append((source[src_start:], target[dst_start:], ""))
+        return pieces
+    return []
+
+
+def review_suggestion(content: str, target: str, compact: bool) -> dict | None:
+    result = json.loads(content)
+    if not isinstance(result, dict) or not isinstance(result.get("issue"), bool):
+        raise ValueError("A revisão não indicou se há uma correção.")
+    if not result["issue"]:
+        return None
+    proposed = result.get("proposed")
+    if compact and ("edits" in result or proposed is None):
+        edits = result.get("edits")
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("A revisão não identificou as alterações propostas.")
+        # Resolve all offsets in the unmodified text. A replacement must never
+        # become an anchor for another edit or change a second occurrence by mistake.
+        spans = []
+        for edit in edits:
+            before = edit.get("before") if isinstance(edit, dict) else None
+            after = edit.get("after") if isinstance(edit, dict) else None
+            if not isinstance(before, str) or not before or not isinstance(after, str):
+                raise ValueError("Uma das alterações propostas é inválida.")
+            start = target.find(before)
+            if start < 0 or target.find(before, start + 1) >= 0:
+                raise ValueError(
+                    "Não foi possível localizar uma correção de forma inequívoca na tradução."
+                )
+            spans.append((start, start + len(before), after))
+        pieces = []
+        end = 0
+        for start, stop, after in sorted(spans):
+            if start < end:
+                raise ValueError("A revisão propôs alterações sobrepostas.")
+            pieces.extend([target[end:start], after])
+            end = stop
+        proposed = "".join(pieces) + target[end:]
+    if not isinstance(proposed, str) or not proposed.strip():
+        raise ValueError("A revisão indicou uma correção sem texto proposto.")
+    suggestion = {"proposed": proposed}
+    for key in ("category", "severity", "explanation"):
+        value = result.get(key)
+        suggestion[key] = value if isinstance(value, str) else ""
+    return suggestion
+
+
+def review_text(model, context, source, target, *, thinking, activity, cancelled):
+    instructions = (
+        "Review a translation against its source for meaning, omissions, terminology and fluency. "
+        "Preserve paragraph boundaries, placeholders and inline tags. Return only JSON. "
+        'If correct, return {"issue":false}. Otherwise set issue=true, with category, severity and a short explanation. '
+    )
+
+    def ask(original, translation, reference, phase=""):
+        if cancelled():
+            raise InterruptedError("Tarefa cancelada.")
+        compact = phase == "review_compact"
+        format_instruction = (
+            'Return edits, an array of {"before":"exact unique substring of translation","after":"replacement"}. '
+            "Use non-overlapping edits against the supplied translation. Include enough adjacent text to identify each occurrence."
+            if compact
+            else "Return the entire corrected translation in proposed."
+        )
+
+        def progress(stage, preview):
+            activity(phase or stage, "")
+
+        content = chat(
+            model,
+            instructions + format_instruction,
+            json.dumps(
+                {"context": reference, "source": original, "translation": translation},
+                ensure_ascii=False,
+            ),
+            json_output=True,
+            thinking=thinking,
+            activity=progress,
+        )
+        return review_suggestion(content, translation, compact)
+
+    try:
+        return ask(source, target, context)
+    except CompletionLimitError:
+        pass
+    reference = {
+        key: value for key, value in context.items() if key not in ("previous", "next")
+    }
+    try:
+        return ask(source, target, reference, "review_compact")
+    except CompletionLimitError as error:
+        limit = error
+
+    parts = review_parts(source, target)
+    corrected = []
+    suggestions = []
+    try:
+        for i, (original, translation, separator) in enumerate(parts, 1):
+            partial_reference = {
+                **reference,
+                "terms": [
+                    term
+                    for term in reference.get("terms", [])
+                    if term["source"].casefold() in original.casefold()
+                ],
+            }
+            suggestion = ask(
+                original,
+                translation,
+                partial_reference,
+                f"review_part_{i}_{len(parts)}",
+            )
+            if suggestion:
+                suggestions.append(suggestion)
+            corrected.append(
+                (suggestion["proposed"] if suggestion else translation) + separator
+            )
+        if parts:
+            if not suggestions:
+                return None
+            merged = {"proposed": "".join(corrected)}
+            for key in ("category", "severity", "explanation"):
+                merged[key] = " · ".join(
+                    dict.fromkeys(s[key] for s in suggestions if s.get(key))
+                )
+            return merged
+    except CompletionLimitError as error:
+        limit = error
+    if isinstance(limit, ContextLimitError):
+        raise ValueError(
+            "O pedido de revisão continua a exceder a janela de contexto. Reduz o contexto do projeto ou aumenta a janela no oMLX e repete a revisão."
+        ) from limit
+    guidance = "A resposta ficou incompleta. Verifica o limite de tokens de saída e o espaço disponível na janela de contexto do oMLX."
+    if thinking is not False:
+        guidance += " Podes também repetir com Thinking desativado."
+    raise ValueError(guidance) from limit
+
+
 def save_block(
     db: sqlite3.Connection,
     document_id: str,
     original: dict,
     patch: dict,
-) -> bool:
+    job: sqlite3.Row,
+) -> None:
     raw = db.execute(
         "SELECT blocks FROM documents WHERE id=?", (document_id,)
     ).fetchone()["blocks"]
@@ -707,7 +899,7 @@ def save_block(
             raise RuntimeError(
                 "O segmento foi editado durante a tradução e continua vazio. Repete a tarefa."
             )
-        return False
+        return
     if "qa" in patch:
         dismissed = {
             (q["type"], q["message"]): q
@@ -715,12 +907,37 @@ def save_block(
             if q.get("dismissed")
         }
         patch["qa"] = [dismissed.get((q["type"], q["message"]), q) for q in patch["qa"]]
+    fields = ("target", "status", "suggestion", "qa", "memory")
+    before = {key: current.get(key) for key in fields}
     current.update(patch)
+    after = {key: current.get(key) for key in fields}
+    if before != after:
+        change = db.execute(
+            "INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)",
+            (
+                document_id,
+                current["id"],
+                "model:" + job["model"],
+                "ai_" + job["kind"],
+                before["target"] or "",
+                after["target"] or "",
+                int(time.time()),
+            ),
+        )
+        db.execute(
+            "INSERT INTO job_effects(job_id,block_id,before_state,after_state,change_id) VALUES(?,?,?,?,?)",
+            (
+                job["id"],
+                current["id"],
+                json.dumps(before, ensure_ascii=False),
+                json.dumps(after, ensure_ascii=False),
+                change.lastrowid,
+            ),
+        )
     db.execute(
         "UPDATE documents SET blocks=? WHERE id=?",
         (json.dumps(blocks, ensure_ascii=False), document_id),
     )
-    return True
 
 
 def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
@@ -735,6 +952,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     options = json.loads(item["options"] or "{}")
     if "blocks" not in options:
         options.update(
+            undo_version=1,
             project=dict(project),
             terms=relevant_terms(db, item["project_id"]),
             blocks=json.loads(document["blocks"]),
@@ -887,44 +1105,27 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 ),
             }
         else:
-            system = "Review a translation against its source for meaning, omissions, terminology and fluency. Return only JSON: issue (boolean), category, severity, explanation, proposed. If correct, issue=false and proposed is empty. Preserve paragraph boundaries and inline tags."
-            content = chat(
-                item["model"],
-                system,
-                json.dumps(
-                    {"context": context, "source": source, "translation": target},
-                    ensure_ascii=False,
-                ),
-                json_output=True,
-                thinking=thinking,
-                activity=activity,
-            )
-            result = json.loads(content)
-            if not isinstance(result, dict) or not isinstance(
-                result.get("issue"), bool
-            ):
-                raise ValueError("A revisão não indicou se há uma correção.")
-            issue = result["issue"]
-            if issue and (
-                not isinstance(result.get("proposed"), str)
-                or not result["proposed"].strip()
-            ):
-                raise ValueError("A revisão indicou uma correção sem texto proposto.")
-            suggestion = (
-                {
-                    key: result.get(key, "")
-                    for key in ("category", "severity", "explanation", "proposed")
-                }
-                if issue
-                else None
-            )
+            try:
+                suggestion = review_text(
+                    item["model"],
+                    context,
+                    source,
+                    target,
+                    thinking=thinking,
+                    activity=activity,
+                    cancelled=cancelled,
+                )
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ValueError(
+                    f"Segmento {number}/{len(segments)}: {error}"
+                ) from error
             if suggestion is not None:
                 suggestion["base_target"] = target
             patch = {
                 "suggestion": suggestion,
                 "status": "edited"
                 if status == "edited"
-                else ("suggested" if issue else "reviewed"),
+                else ("suggested" if suggestion else "reviewed"),
                 "qa": qa(source, target, terms),
             }
         # Re-read the block after inference while holding the write transaction.
@@ -933,20 +1134,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             db.execute("BEGIN IMMEDIATE")
             if cancelled():
                 return
-            saved = save_block(db, item["document_id"], block, patch)
-            if saved and translating:
-                db.execute(
-                    "INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        item["document_id"],
-                        block["id"],
-                        "model:" + item["model"],
-                        "ai_translate",
-                        target,
-                        patch["target"],
-                        int(time.time()),
-                    ),
-                )
+            save_block(db, item["document_id"], block, patch, item)
             db.execute(
                 "UPDATE jobs SET progress=?,updated=? WHERE id=?",
                 (completed, int(time.time()), item["id"]),
@@ -1140,10 +1328,19 @@ def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             destination.write_text(rendered, encoding="utf-8")
         else:
             raise ValueError("Unsupported export format")
-        db.execute(
-            "INSERT INTO exports(id,document_id,format,path,created) VALUES(?,?,?,?,?)",
-            (item["id"], document["id"], fmt, str(destination), int(time.time())),
+        saved = db.execute(
+            "INSERT INTO exports(id,document_id,format,path,created) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='running')",
+            (
+                item["id"],
+                document["id"],
+                fmt,
+                str(destination),
+                int(time.time()),
+                item["id"],
+            ),
         )
+        if not saved.rowcount:
+            raise InterruptedError("Exportação cancelada.")
     except Exception:
         destination.unlink(missing_ok=True)
         directory.rmdir()
@@ -1186,19 +1383,21 @@ def run_once(db: sqlite3.Connection) -> bool:
             (int(time.time()), item["id"]),
         )
     except Exception as error:
-        if item["kind"] == "import":
-            db.execute(
-                "UPDATE jobs SET status='cancelled' WHERE document_id=? AND status='waiting_import'",
-                (item["document_id"],),
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            failed = db.execute(
+                "UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'",
+                (str(error)[:1000], int(time.time()), item["id"]),
             )
-            db.execute(
-                "UPDATE documents SET status='import_error' WHERE id=?",
-                (item["document_id"],),
-            )
-        db.execute(
-            "UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'",
-            (str(error)[:1000], int(time.time()), item["id"]),
-        )
+            if failed.rowcount and item["kind"] == "import":
+                db.execute(
+                    "UPDATE jobs SET status='cancelled' WHERE document_id=? AND status='waiting_import'",
+                    (item["document_id"],),
+                )
+                db.execute(
+                    "UPDATE documents SET status='import_error' WHERE id=?",
+                    (item["document_id"],),
+                )
     return True
 
 

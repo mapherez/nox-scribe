@@ -101,7 +101,7 @@ func inSet(v string, items ...string) bool {
 
 func (s *server) role(p principal, projectID string) (string, error) {
 	var exists int
-	if err := s.db.QueryRow("SELECT 1 FROM projects WHERE id=?", projectID).Scan(&exists); err != nil {
+	if err := s.db.QueryRow("SELECT 1 FROM live_projects WHERE id=?", projectID).Scan(&exists); err != nil {
 		return "", err
 	}
 	if p.Owner {
@@ -129,12 +129,13 @@ func (s *server) requireProject(w http.ResponseWriter, p principal, id string, e
 }
 func (s *server) projectForDocument(id string) (string, error) {
 	var projectID string
-	err := s.db.QueryRow("SELECT project_id FROM documents WHERE id=?", id).Scan(&projectID)
+	err := s.db.QueryRow("SELECT project_id FROM live_documents WHERE id=?", id).Scan(&projectID)
 	return projectID, err
 }
 
 func (s *server) routes() http.Handler {
 	m := http.NewServeMux()
+	s.trashRoutes(m)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	m.HandleFunc("GET /auth/nox/start", s.loginStart)
 	m.HandleFunc("GET /auth/nox/callback", s.loginCallback)
@@ -160,6 +161,11 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /api/documents/{document}", s.protected(s.getDocument))
 	m.HandleFunc("POST /api/documents/{document}/confirm", s.protected(s.confirmDocument))
 	m.HandleFunc("PATCH /api/documents/{document}/blocks/{block}", s.protected(s.updateBlock))
+	m.HandleFunc("GET /api/documents/{document}/undo", s.protected(s.listUndoTasks))
+	m.HandleFunc("GET /api/documents/{document}/undo/{job}", s.protected(s.undoTask))
+	m.HandleFunc("POST /api/documents/{document}/undo/{job}", s.protected(s.undoTask))
+	m.HandleFunc("POST /api/documents/{document}/blocks/{block}/memory", s.protected(s.saveMemoryExcerpt))
+	m.HandleFunc("GET /api/documents/{document}/blocks/{block}/memory", s.protected(s.blockMemoryMatches))
 	m.HandleFunc("GET /api/documents/{document}/history", s.protected(s.history))
 	m.HandleFunc("POST /api/documents/{document}/jobs", s.protected(s.createJob))
 	m.HandleFunc("GET /api/documents/{document}/jobs", s.protected(s.listJobs))
@@ -176,6 +182,8 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("POST /api/memories", s.protected(s.createMemory))
 	m.HandleFunc("GET /api/memories/{memory}/entries", s.protected(s.listMemoryEntries))
 	m.HandleFunc("POST /api/memories/{memory}/entries", s.protected(s.addMemoryEntry))
+	m.HandleFunc("PUT /api/memories/{memory}/promotions/{entry}", s.protected(s.changePromotion))
+	m.HandleFunc("DELETE /api/memories/{memory}/promotions/{entry}", s.protected(s.changePromotion))
 	m.HandleFunc("PUT /api/projects/{project}/glossaries/{glossary}", s.protected(s.attachGlossary))
 	m.HandleFunc("DELETE /api/projects/{project}/glossaries/{glossary}", s.protected(s.detachGlossary))
 	m.HandleFunc("PUT /api/projects/{project}/memories/{memory}", s.protected(s.attachMemory))
@@ -186,10 +194,10 @@ func (s *server) routes() http.Handler {
 }
 
 func (s *server) listProjects(w http.ResponseWriter, r *http.Request, p principal) {
-	query := `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model FROM projects WHERE id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?)) ORDER BY created DESC`
+	query := `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model FROM live_projects WHERE id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?)) ORDER BY created DESC`
 	args := []any{p.Subject, p.Email}
 	if p.Owner {
-		query = `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model FROM projects ORDER BY created DESC`
+		query = `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model FROM live_projects ORDER BY created DESC`
 		args = nil
 	}
 	rows, err := s.db.Query(query, args...)
@@ -268,7 +276,7 @@ func (s *server) getProject(w http.ResponseWriter, r *http.Request, p principal)
 		return
 	}
 	var x project
-	err := s.db.QueryRow(`SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model FROM projects WHERE id=?`, id).Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model)
+	err := s.db.QueryRow(`SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model FROM live_projects WHERE id=?`, id).Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -384,7 +392,7 @@ func (s *server) removeMember(w http.ResponseWriter, r *http.Request, p principa
 
 func (s *server) listDocuments(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("project")
-	query := "SELECT id,project_id,name,format,mode,status,blocks FROM documents"
+	query := "SELECT id,project_id,name,format,mode,status,blocks FROM live_documents"
 	var args []any
 	if id != "" {
 		if !s.requireProject(w, p, id, false) {
@@ -396,7 +404,7 @@ func (s *server) listDocuments(w http.ResponseWriter, r *http.Request, p princip
 		query += " WHERE project_id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?))"
 		args = append(args, p.Subject, p.Email)
 	}
-	rows, err := s.db.Query(query+" ORDER BY created DESC,rowid DESC", args...)
+	rows, err := s.db.Query(query+" ORDER BY created DESC,seq DESC", args...)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -591,14 +599,14 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	var x document
-	var raw, warnings string
-	err = s.db.QueryRow("SELECT id,project_id,name,format,mode,status,blocks,warnings FROM documents WHERE id=?", id).Scan(&x.ID, &x.ProjectID, &x.Name, &x.Format, &x.Mode, &x.Status, &raw, &warnings)
+	var raw, warnings, trashVersion string
+	err = s.db.QueryRow("SELECT id,project_id,name,format,mode,status,blocks,warnings,COALESCE((SELECT value FROM config WHERE key='trash_version'),'') FROM live_documents WHERE id=?", id).Scan(&x.ID, &x.ProjectID, &x.Name, &x.Format, &x.Mode, &x.Status, &raw, &warnings, &trashVersion)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	// The editor polls while a worker or another editor may be changing the document.
-	etag := "\"" + tokenHash(id+"|"+x.Status+"|"+warnings+"|"+raw) + "\""
+	etag := "\"" + tokenHash(id+"|"+x.Status+"|"+warnings+"|"+trashVersion+"|"+raw) + "\""
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Header.Get("If-None-Match") == etag {
@@ -606,6 +614,10 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	_ = json.Unmarshal([]byte(raw), &x.Blocks)
+	if err = s.visibleBlockMemories(x.Blocks, projectID); err != nil {
+		dbError(w, err)
+		return
+	}
 	_, x.Sections = documentOutline(x.Blocks)
 	_ = json.Unmarshal([]byte(warnings), &x.Warnings)
 	writeJSON(w, 200, x)
@@ -672,7 +684,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	var raw string
-	if err = s.db.QueryRow("SELECT blocks FROM documents WHERE id=?", id).Scan(&raw); err != nil {
+	if err = s.db.QueryRow("SELECT blocks FROM live_documents WHERE id=?", id).Scan(&raw); err != nil {
 		dbError(w, err)
 		return
 	}
@@ -697,7 +709,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	if input.Action == "edit" && input.Target == item.Target && item.Status == "edited" {
-		writeJSON(w, 200, item)
+		s.writeEditedBlock(w, *item, projectID)
 		return
 	}
 	if (input.BaseTarget != nil && *input.BaseTarget != item.Target) || (input.BaseStatus != nil && *input.BaseStatus != item.Status) {
@@ -793,7 +805,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec("UPDATE documents SET blocks=? WHERE id=? AND blocks=?", string(updated), id, raw)
+	result, err := tx.Exec("UPDATE documents SET blocks=? WHERE id=? AND blocks=? AND id IN(SELECT id FROM live_documents)", string(updated), id, raw)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -807,18 +819,11 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		dbError(w, err)
 		return
 	}
-	if inSet(input.Action, "approve", "accept_suggestion") && (oldStatus != "approved" || before != item.Target) {
-		_, err = tx.Exec(`INSERT INTO memory_entries(id,memory_id,source_lang,target_lang,source_hash,source,target,origin_document,created) SELECT ?,?,source_lang,target_lang,?,?,?,?,? FROM projects WHERE id=?`, randomHex(16), "project-"+projectID, normalizedHash(item.Source), item.Source, item.Target, id, time.Now().Unix(), projectID)
-		if err != nil {
-			dbError(w, err)
-			return
-		}
-	}
 	if err = tx.Commit(); err != nil {
 		dbError(w, err)
 		return
 	}
-	writeJSON(w, 200, item)
+	s.writeEditedBlock(w, *item, projectID)
 }
 func normalizedHash(v string) string {
 	return tokenHash(strings.Join(strings.Fields(strings.ToLower(v)), " "))
@@ -880,7 +885,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	var mode, status string
-	if err = s.db.QueryRow("SELECT mode,status FROM documents WHERE id=?", id).Scan(&mode, &status); err != nil {
+	if err = s.db.QueryRow("SELECT mode,status FROM live_documents WHERE id=?", id).Scan(&mode, &status); err != nil {
 		dbError(w, err)
 		return
 	}
@@ -904,7 +909,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 	total := 0
 	if input.Kind == "review" || input.Kind == "export" || input.SectionID != "" || input.Range != nil {
 		var raw string
-		if err = s.db.QueryRow("SELECT blocks FROM documents WHERE id=?", id).Scan(&raw); err != nil {
+		if err = s.db.QueryRow("SELECT blocks FROM live_documents WHERE id=?", id).Scan(&raw); err != nil {
 			dbError(w, err)
 			return
 		}
@@ -1065,7 +1070,7 @@ func (s *server) listExports(w http.ResponseWriter, r *http.Request, p principal
 	if !s.requireProject(w, p, projectID, false) {
 		return
 	}
-	rows, err := s.db.Query("SELECT e.id,e.format,e.created,e.path,d.name,p.target_lang FROM exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.document_id=? ORDER BY e.created DESC,e.rowid DESC", id)
+	rows, err := s.db.Query("SELECT e.id,e.format,e.created,e.path,d.name,p.target_lang FROM live_exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.document_id=? ORDER BY e.created DESC,e.seq DESC", id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -1083,7 +1088,7 @@ func (s *server) listExports(w http.ResponseWriter, r *http.Request, p principal
 }
 func (s *server) downloadExport(w http.ResponseWriter, r *http.Request, p principal) {
 	var docID, format, path, title, lang string
-	if s.db.QueryRow("SELECT e.document_id,e.format,e.path,d.name,p.target_lang FROM exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.id=?", r.PathValue("export")).Scan(&docID, &format, &path, &title, &lang) != nil {
+	if s.db.QueryRow("SELECT e.document_id,e.format,e.path,d.name,p.target_lang FROM live_exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.id=?", r.PathValue("export")).Scan(&docID, &format, &path, &title, &lang) != nil {
 		writeError(w, 404, "export unavailable")
 		return
 	}

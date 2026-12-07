@@ -1,16 +1,18 @@
 package app
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 )
 
 func (s *server) listGlossaries(w http.ResponseWriter, r *http.Request, p principal) {
-	query, args := "SELECT id,name FROM glossaries WHERE owner_subject=? ORDER BY name", []any{p.Subject}
+	query, args := "SELECT id,name FROM live_glossaries WHERE owner_subject=? ORDER BY name", []any{p.Subject}
 	if p.Owner {
-		query, args = "SELECT id,name FROM glossaries ORDER BY name", nil
+		query, args = "SELECT id,name FROM live_glossaries ORDER BY name", nil
 	}
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -45,7 +47,7 @@ func (s *server) createGlossary(w http.ResponseWriter, r *http.Request, p princi
 }
 func (s *server) ownsGlossary(p principal, id string) bool {
 	var owner string
-	return s.db.QueryRow("SELECT owner_subject FROM glossaries WHERE id=?", id).Scan(&owner) == nil && (p.Owner || owner == p.Subject)
+	return s.db.QueryRow("SELECT owner_subject FROM live_glossaries WHERE id=?", id).Scan(&owner) == nil && (p.Owner || owner == p.Subject)
 }
 func (s *server) listTerms(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("glossary")
@@ -109,9 +111,9 @@ func (s *server) deleteTerm(w http.ResponseWriter, r *http.Request, p principal)
 }
 
 func (s *server) listMemories(w http.ResponseWriter, r *http.Request, p principal) {
-	query, args := "SELECT id,name FROM memories WHERE owner_subject=? AND id NOT LIKE 'project-%' ORDER BY name", []any{p.Subject}
+	query, args := "SELECT id,name FROM live_memories WHERE owner_subject=? AND id NOT LIKE 'project-%' ORDER BY name", []any{p.Subject}
 	if p.Owner {
-		query, args = "SELECT id,name FROM memories WHERE id NOT LIKE 'project-%' ORDER BY name", nil
+		query, args = "SELECT id,name FROM live_memories WHERE id NOT LIKE 'project-%' ORDER BY name", nil
 	}
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -146,7 +148,7 @@ func (s *server) createMemory(w http.ResponseWriter, r *http.Request, p principa
 }
 func (s *server) ownsMemory(p principal, id string) bool {
 	var owner string
-	return s.db.QueryRow("SELECT owner_subject FROM memories WHERE id=?", id).Scan(&owner) == nil && (p.Owner || owner == p.Subject)
+	return s.db.QueryRow("SELECT owner_subject FROM live_memories WHERE id=?", id).Scan(&owner) == nil && (p.Owner || owner == p.Subject)
 }
 func (s *server) listMemoryEntries(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("memory")
@@ -159,32 +161,56 @@ func (s *server) listMemoryEntries(w http.ResponseWriter, r *http.Request, p pri
 		writeError(w, 400, "search too long")
 		return
 	}
-	query, args := "SELECT id,source_lang,target_lang,source,target,origin_document FROM memory_entries WHERE memory_id=? ORDER BY created DESC LIMIT 100", []any{id}
-	if needle != "" {
-		query = "SELECT id,source_lang,target_lang,source,target,origin_document FROM memory_entries WHERE memory_id=? AND (source LIKE ? OR target LIKE ?) ORDER BY created DESC LIMIT 100"
-		args = []any{id, "%" + needle + "%", "%" + needle + "%"}
+	destination := r.URL.Query().Get("destination")
+	promoted := "0"
+	var args []any
+	if destination != "" {
+		if !strings.HasPrefix(id, "project-") || strings.HasPrefix(destination, "project-") || !s.ownsMemory(p, destination) {
+			writeError(w, 404, "shared memory unavailable")
+			return
+		}
+		promoted = "EXISTS (SELECT 1 FROM live_entries dst WHERE dst.memory_id=? AND " + samePromotion + ")"
+		args = append(args, destination)
 	}
+	query := "SELECT src.id,src.source_lang,src.target_lang,src.source,src.target,src.origin_document," + promoted + " FROM live_entries src WHERE src.memory_id=?"
+	args = append(args, id)
+	if needle != "" {
+		query += " AND (src.source LIKE ? OR src.target LIKE ?)"
+		args = append(args, "%"+needle+"%", "%"+needle+"%")
+	}
+	query += " ORDER BY src.created DESC,src.id LIMIT 100"
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	defer rows.Close()
-	out := []map[string]string{}
+	out := []map[string]any{}
 	for rows.Next() {
 		var eid, srcLang, dstLang, src, dst, origin string
-		if rows.Scan(&eid, &srcLang, &dstLang, &src, &dst, &origin) == nil {
-			out = append(out, map[string]string{"id": eid, "source_lang": srcLang, "target_lang": dstLang, "source": src, "target": dst, "origin_document": origin})
+		var included bool
+		if err := rows.Scan(&eid, &srcLang, &dstLang, &src, &dst, &origin, &included); err != nil {
+			dbError(w, err)
+			return
 		}
+		entry := map[string]any{"id": eid, "source_lang": srcLang, "target_lang": dstLang, "source": src, "target": dst, "origin_document": origin}
+		if destination != "" {
+			entry["promoted"] = included
+		}
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		dbError(w, err)
+		return
 	}
 	writeJSON(w, 200, out)
 }
+
+// Older releases copied the bilingual pair and its provenance, without recording a source entry ID.
+const samePromotion = `dst.source_lang=src.source_lang AND dst.target_lang=src.target_lang AND dst.source_hash=src.source_hash
+  AND dst.origin_document=src.origin_document AND dst.source=src.source AND dst.target=src.target`
+
 func (s *server) addMemoryEntry(w http.ResponseWriter, r *http.Request, p principal) {
-	id := r.PathValue("memory")
-	if strings.HasPrefix(id, "project-") || !s.ownsMemory(p, id) {
-		writeError(w, 403, "shared memory required")
-		return
-	}
 	var v struct {
 		EntryID string `json:"entry_id"`
 	}
@@ -192,23 +218,94 @@ func (s *server) addMemoryEntry(w http.ResponseWriter, r *http.Request, p princi
 		writeError(w, 400, "entry_id required")
 		return
 	}
-	var srcLang, dstLang, hash, src, dst, origin string
-	err := s.db.QueryRow("SELECT source_lang,target_lang,source_hash,source,target,origin_document FROM memory_entries WHERE id=? AND memory_id LIKE 'project-%'", v.EntryID).Scan(&srcLang, &dstLang, &hash, &src, &dst, &origin)
-	if err != nil {
+	r.SetPathValue("entry", v.EntryID)
+	s.changePromotion(w, r, p)
+}
+func (s *server) changePromotion(w http.ResponseWriter, r *http.Request, p principal) {
+	dest, entry := r.PathValue("memory"), r.PathValue("entry")
+	if strings.HasPrefix(dest, "project-") || !s.ownsMemory(p, dest) {
+		writeError(w, 403, "shared memory required")
+		return
+	}
+	const source = ` FROM live_entries src JOIN live_documents d ON d.id=src.origin_document AND src.memory_id='project-'||d.project_id WHERE src.id=?`
+	var project string
+	err := s.db.QueryRow("SELECT d.project_id"+source, entry).Scan(&project)
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, 404, "project entry unavailable")
 		return
 	}
-	projectID, err := s.projectForDocument(origin)
-	if err != nil || !s.requireProject(w, p, projectID, true) {
-		return
-	}
-	newID := randomHex(16)
-	_, err = s.db.Exec("INSERT INTO memory_entries(id,memory_id,source_lang,target_lang,source_hash,source,target,origin_document,created) VALUES(?,?,?,?,?,?,?,?,?)", newID, id, srcLang, dstLang, hash, src, dst, origin, time.Now().Unix())
 	if err != nil {
 		dbError(w, err)
 		return
 	}
-	writeJSON(w, 201, map[string]string{"id": newID})
+	if !s.requireProject(w, p, project, true) {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	// Resolve both ends again inside the transaction, including concurrent moves to the trash.
+	var owner string
+	err = tx.QueryRow("SELECT owner_subject FROM live_memories WHERE id=? AND EXISTS(SELECT 1"+source+")", dest, entry).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, 404, "memory or entry unavailable")
+		return
+	}
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if !p.Owner && owner != p.Subject {
+		writeError(w, 403, "shared memory required")
+		return
+	}
+	const match = " FROM live_entries src JOIN live_entries dst ON " + samePromotion + " WHERE src.id=? AND dst.memory_id=?"
+	var id string
+	err = tx.QueryRow("SELECT dst.id"+match+" ORDER BY dst.created,dst.id LIMIT 1", entry, dest).Scan(&id)
+	exists := err == nil
+	if !exists && !errors.Is(err, sql.ErrNoRows) {
+		dbError(w, err)
+		return
+	}
+	include := r.Method != http.MethodDelete
+	code := http.StatusOK
+	if include && !exists {
+		// Reuse a previously removed copy so repeated toggles preserve its ID.
+		err = tx.QueryRow(`SELECT dst.id FROM live_entries src JOIN memory_entries dst ON `+samePromotion+`
+      JOIN trash t ON t.kind='entry' AND t.id=dst.id WHERE src.id=? AND dst.memory_id=?
+      AND NOT EXISTS(SELECT 1 FROM trash_contents c WHERE c.kind='entry' AND c.id=dst.id AND (c.root_kind<>'entry' OR c.root_id<>dst.id))
+      ORDER BY dst.created,dst.id LIMIT 1`, entry, dest).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			id = randomHex(16)
+			_, err = tx.Exec(`INSERT INTO memory_entries(id,memory_id,source_lang,target_lang,source_hash,source,target,origin_document,created)
+        SELECT ?,?,source_lang,target_lang,source_hash,source,target,origin_document,unixepoch() FROM live_entries WHERE id=?`, id, dest, entry)
+		} else if err == nil {
+			_, err = tx.Exec("DELETE FROM trash WHERE kind='entry' AND id=?", id)
+		}
+		code = http.StatusCreated
+	} else if !include && exists {
+		// An older client could have promoted this exact pair more than once.
+		_, err = tx.Exec("INSERT INTO trash(kind,id,name,project_id,owner,created) SELECT 'entry',dst.id,substr(dst.source,1,160),'',?,unixepoch()"+match, owner, entry, dest)
+		if err == nil {
+			_, err = tx.Exec("INSERT INTO trash_contents SELECT 'entry',dst.id,'entry',dst.id"+match, entry, dest)
+		}
+	} else {
+		err = nil
+	}
+	if err == nil && include != exists {
+		_, err = tx.Exec(bumpTrashVersion)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, code, map[string]any{"id": id, "promoted": include})
 }
 func (s *server) attachGlossary(w http.ResponseWriter, r *http.Request, p principal) {
 	projectID, id := r.PathValue("project"), r.PathValue("glossary")
@@ -269,8 +366,8 @@ func (s *server) projectResources(w http.ResponseWriter, r *http.Request, p prin
 	if !s.requireProject(w, p, id, false) {
 		return
 	}
-	rows, err := s.db.Query(`SELECT 'glossaries',g.id,g.name FROM glossaries g JOIN project_glossaries a ON a.glossary_id=g.id WHERE a.project_id=?
-	 UNION ALL SELECT 'memories',m.id,m.name FROM memories m JOIN project_memories a ON a.memory_id=m.id WHERE a.project_id=? ORDER BY 3`, id, id)
+	rows, err := s.db.Query(`SELECT 'glossaries',g.id,g.name FROM live_glossaries g JOIN project_glossaries a ON a.glossary_id=g.id WHERE a.project_id=?
+	 UNION ALL SELECT 'memories',m.id,m.name FROM live_memories m JOIN project_memories a ON a.memory_id=m.id WHERE a.project_id=? ORDER BY 3`, id, id)
 	if err != nil {
 		dbError(w, err)
 		return
