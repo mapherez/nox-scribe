@@ -1,3 +1,4 @@
+import { ExcerptSelection, excerptPlain, type ExcerptPick } from "./ExcerptSelection";
 import { MemoryExcerpt, SegmentMemory } from "./MemoryExcerpt";
 import { UndoTask } from "./UndoTask";
 import { DeleteItem } from "./Trash";
@@ -91,6 +92,7 @@ export function Editor({
   navigate: Navigate;
   guard: LeaveGuard;
 }) {
+  const workspaceRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [doc, setDoc] = useState<Doc | null>(null);
   const current = useRef<Doc | null>(null);
@@ -109,7 +111,11 @@ export function Editor({
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>(null);
   const [excerptNotice, setExcerptNotice] = useState<{ id: string; text: string } | null>(null);
-  const [excerpt, setExcerpt] = useState<{ block: Block; number: number } | null>(null);
+  const [excerpt, setExcerpt] = useState<{
+    block: Block;
+    number: number;
+    pick?: ExcerptPick;
+  } | null>(null);
   const [resourceQuery, setResourceQuery] = useState("");
   const [history, setHistory] = useState<Change[]>([]);
   const [historyFilter, setHistoryFilter] = useState<"all" | "segment">("segment");
@@ -445,6 +451,24 @@ export function Editor({
       if (live.current) setLocked(false);
     }
   };
+  function openExcerpt(blockId: string, pick?: ExcerptPick) {
+    void writing(async () => {
+      const saved = current.current?.blocks?.find((b) => b.id === blockId);
+      if (!saved || !saved.target.trim()) return;
+      if (
+        pick &&
+        !(
+          pick.side === "source" ? saved.source : excerptPlain(saved.target, doc?.format === "docx")
+        ).includes(pick.text)
+      ) {
+        setError("O texto do segmento mudou. Volta a selecionar o excerto.");
+        return;
+      }
+      setExcerptNotice(null);
+      choose(blockId);
+      setExcerpt({ block: saved, number: numbers.get(blockId) || 0, pick });
+    });
+  }
   async function decide(block: Block, action: string, extra: Record<string, unknown> = {}) {
     await writing(async () => {
       const latest = current.current?.blocks?.find((b) => b.id === block.id);
@@ -572,6 +596,7 @@ export function Editor({
   return (
     <>
       <div
+        ref={workspaceRef}
         className="document-workspace"
         data-size={textSize}
         onKeyDown={(e) => {
@@ -920,14 +945,8 @@ export function Editor({
                     decide={decide}
                     showMemory={() => setPanel("memory")}
                     excerptNotice={excerptNotice?.id === b.id ? excerptNotice.text : ""}
-                    saveExcerpt={() =>
-                      void writing(async () => {
-                        setExcerptNotice(null);
-                        const saved = current.current?.blocks?.find((item) => item.id === b.id);
-                        if (saved && saved.target.trim())
-                          setExcerpt({ block: saved, number: numbers.get(saved.id) || 0 });
-                      })
-                    }
+                    docx={doc.format === "docx"}
+                    saveExcerpt={() => openExcerpt(b.id)}
                   />
                 ))}
                 {!visible.length && (
@@ -998,9 +1017,13 @@ export function Editor({
           </>
         )}
       </div>
+      {ready && !reader && !locked && !panel && !excerpt && (
+        <ExcerptSelection root={workspaceRef} choose={openExcerpt} />
+      )}
       {excerpt && doc && !reader && (
         <MemoryExcerpt
           block={excerpt.block}
+          pick={excerpt.pick}
           number={excerpt.number}
           docx={doc.format === "docx"}
           path={path}

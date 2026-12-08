@@ -60,7 +60,7 @@ const sections = [
   "Lixo",
 ];
 
-async function fixture(browser, owner = true) {
+async function fixture(browser, owner = true, contextOptions = {}) {
   const people = [
     {
       email: "leonor@example.test",
@@ -69,7 +69,11 @@ async function fixture(browser, owner = true) {
       projects: { atlas: "reader" },
     },
   ];
-  const context = await browser.newContext({ serviceWorkers: "block", locale: "pt-PT" });
+  const context = await browser.newContext({
+    serviceWorkers: "block",
+    locale: "pt-PT",
+    ...contextOptions,
+  });
   const unexpected = [];
   let model = "";
   await context.route("**/*", async (route) => {
@@ -832,23 +836,58 @@ test("navigation remains usable across workspace, document and administration sc
         await dlg.getByRole("button", { name: "Guardar segmento inteiro" }).waitFor();
         await dlg.getByRole("button", { name: "Cancelar" }).click();
         assert.equal(entries.length, 0);
-        await open.click();
-        const source = dlg.getByRole("textbox", { name: "Original" }),
-          target = dlg.getByRole("textbox", { name: "Tradução" });
-        await source.focus();
-        await source.press("Home");
-        await source.press("Shift+End");
-        await source.evaluate((el) => {
-          el.setSelectionRange(0, 12);
-          el.dispatchEvent(new Event("select", { bubbles: true }));
-          document.dispatchEvent(new Event("selectionchange"));
+        const bubble = page.getByRole("button", { name: "Adicionar à memória", exact: true });
+        const translation = page.getByRole("textbox", { name: "Tradução do segmento 1" });
+        await translation.focus();
+        await translation.press("Home");
+        for (let i = 0; i < 4; i++) await translation.press("Shift+ArrowRight");
+        await bubble.waitFor();
+        await translation.press("Escape");
+        await bubble.waitFor({ state: "hidden" });
+        await translation.press("Shift+ArrowLeft");
+        await translation.press("Shift+ArrowRight");
+        await bubble.waitFor();
+        await translation.press("Tab");
+        assert(await bubble.evaluate((el) => el === document.activeElement));
+        await bubble.press("Enter");
+        await dlg.getByText("Guia", { exact: true }).waitFor();
+        assert(
+          await dlg.getByRole("button", { name: "Guardar excerto", exact: true }).isDisabled(),
+        );
+        await dlg.getByRole("button", { name: "Cancelar" }).click();
+        assert.equal(entries.length, 0);
+
+        const originalText = page.locator("#segment-s1 [data-excerpt-side=source]");
+        await dlg.waitFor({ state: "detached" });
+        await originalText.hover();
+        const bounds = await originalText.evaluate((el) => {
+          const range = document.createRange(),
+            node = el.firstChild;
+          range.setStart(node, 0);
+          range.setEnd(node, 12);
+          const r = range.getBoundingClientRect();
+          return { x: r.x, y: r.y, w: r.width, h: r.height };
         });
-        await dlg.getByRole("button", { name: "Usar seleção" }).first().click();
-        assert.equal(await source.inputValue(), "Installation");
-        await target.fill("estranho");
+        await page.mouse.move(bounds.x + 0.5, bounds.y + bounds.h / 2);
+        await page.mouse.down();
+        await page.mouse.move(bounds.x + bounds.w - 0.4, bounds.y + bounds.h / 2, { steps: 10 });
+        await page.mouse.up();
+        assert.equal(await page.evaluate(() => window.getSelection().toString()), "Installation");
+        await bubble.waitFor();
+        const pos = await bubble.boundingBox();
+        assert(pos.x >= 0 && pos.x + pos.width <= 390);
+        assert(Math.abs(pos.y + pos.height - bounds.y) < 18);
+        await capture(page, "adicionar-selecao-memoria");
+        await bubble.click();
+        await dlg.getByText("Installation", { exact: true }).waitFor();
+        const target = dlg.getByRole("textbox", { name: "Tradução" });
         const save = dlg.getByRole("button", { name: "Guardar excerto" });
         assert(await save.isDisabled());
-        await target.fill("instalação");
+        await target.focus();
+        await target.press("End");
+        for (let i = 0; i < "instalação".length; i++) await target.press("Shift+ArrowLeft");
+        await dlg.getByText("instalação", { exact: true }).waitFor();
+        await capture(page, "confirmar-par-memoria");
         await save.click();
         await page.getByText("Excerto guardado na memória do projeto.", { exact: true }).waitFor();
         assert.deepEqual(entries, [{ source: "Installation", target: "instalação" }]);
@@ -857,6 +896,56 @@ test("navigation remains usable across workspace, document and administration sc
         await memory.getByText("instalação", { exact: true }).waitFor();
         await memory.getByRole("button", { name: "Copiar tradução" }).waitFor();
         assert.equal(await memory.getByRole("button", { name: "Usar no rascunho" }).count(), 0);
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test(
+    "tapping the contextual action preserves the selected excerpt on a touch viewport",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser, true, {
+        hasTouch: true,
+        isMobile: true,
+        viewport: { width: 390, height: 844 },
+      });
+      const entries = [];
+      try {
+        await page.route("**/api/documents/manual/blocks/s1/memory", (route) => {
+          if (route.request().method() === "GET") return route.fulfill({ json: [] });
+          entries.push(route.request().postDataJSON());
+          return route.fulfill({ json: { id: "entry", state: "created" } });
+        });
+        await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+        const original = page.locator("#segment-s1 [data-excerpt-side=source]");
+        await original.tap({ trial: true });
+        const bottom = await original.evaluate((el) => {
+          const range = document.createRange();
+          range.setStart(el.firstChild, 0);
+          range.setEnd(el.firstChild, "Installation".length);
+          // A mobile OS normally supplies this selection after the user adjusts its handles.
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          return range.getBoundingClientRect().bottom;
+        });
+        const action = page.getByRole("button", { name: "Adicionar à memória", exact: true });
+        await action.waitFor();
+        const bounds = await action.boundingBox();
+        assert(bounds.y >= bottom && bounds.y <= bottom + 12);
+        await action.tap();
+        const dialog = page.getByRole("dialog", { name: "Guardar na memória do projeto" });
+        await dialog.getByText("Installation", { exact: true }).waitFor();
+        const target = dialog.getByRole("textbox", { name: "Tradução" });
+        await target.tap();
+        await target.evaluate((el) => el.setSelectionRange("Guia de ".length, el.value.length));
+        await dialog.getByText("instalação", { exact: true }).waitFor();
+        await dialog.getByRole("button", { name: "Guardar excerto" }).tap();
+        await page.getByText("Excerto guardado na memória do projeto.", { exact: true }).waitFor();
+        assert.deepEqual(entries, [
+          { source: "Installation", target: "instalação", base_target: "Guia de instalação" },
+        ]);
         assert.deepEqual(unexpected, []);
       } finally {
         await context.close();

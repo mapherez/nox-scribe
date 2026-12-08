@@ -1,3 +1,4 @@
+import { excerptPlain, type ExcerptPick } from "./ExcerptSelection";
 import { useEffect, useRef, useState } from "react";
 import { request } from "./api";
 import { Icon, Modal, Notice } from "./ui";
@@ -8,66 +9,62 @@ function ExcerptField({
   original,
   value,
   change,
+  initiallyPicked,
 }: {
-  label: string;
+  label: "Original" | "Tradução";
   original: string;
   value: string;
   change: (s: string) => void;
+  initiallyPicked: boolean;
 }) {
-  const area = useRef<HTMLTextAreaElement>(null);
-  const [selection, setSelection] = useState("");
-  const valid = !!value.trim() && original.includes(value.trim());
+  const [expanded, setExpanded] = useState(!initiallyPicked);
+  const field = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const area = field.current;
+    if (!area) return;
+    const selectionChanged = () => {
+      const picked = area.value.slice(area.selectionStart, area.selectionEnd).trim();
+      if (picked) change(picked);
+    };
+    area.addEventListener("select", selectionChanged);
+    area.addEventListener("selectionchange", selectionChanged);
+    return () => {
+      area.removeEventListener("select", selectionChanged);
+      area.removeEventListener("selectionchange", selectionChanged);
+    };
+  }, [expanded, change]);
   return (
     <div className="excerpt-field">
-      <label>
-        {label}
-        <textarea
-          ref={area}
-          rows={3}
-          value={value}
-          aria-invalid={!valid}
-          onSelect={(e) => {
-            const el = e.currentTarget;
-            setSelection(el.value.slice(el.selectionStart, el.selectionEnd).trim());
-          }}
-          onChange={(e) => {
-            change(e.target.value);
-            setSelection("");
-          }}
-        />
-      </label>
-      <div className="excerpt-tools">
-        <button
-          type="button"
-          className="text-action"
-          disabled={!selection || selection === value.trim()}
-          onClick={() => {
-            change(selection);
-            setSelection("");
-            area.current?.focus();
-          }}
-        >
-          Usar seleção
-        </button>
-        {value !== original && (
+      {expanded ? (
+        <>
+          <label>
+            {label}
+            <textarea readOnly value={original} rows={3} dir="auto" ref={field} />
+          </label>
           <button
             type="button"
             className="text-action"
             onClick={() => {
               change(original);
-              setSelection("");
+              setExpanded(false);
             }}
           >
-            Repor texto
+            {label === "Original" ? "Usar original inteiro" : "Usar tradução inteira"}
           </button>
-        )}
-      </div>
-      {!valid && (
-        <small className="error-text">
-          {value.trim()
-            ? "Escolhe texto que faça parte deste segmento."
-            : "Indica o excerto a guardar."}
-        </small>
+        </>
+      ) : (
+        <strong>{label}</strong>
+      )}
+      {value && (
+        <div className="excerpt-chosen">
+          <Icon name="check" />
+          <span dir="auto">{value}</span>
+          {!expanded && (
+            <button type="button" className="text-action" onClick={() => setExpanded(true)}>
+              Alterar seleção
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -77,6 +74,7 @@ export function MemoryExcerpt({
   block,
   number,
   docx,
+  pick,
   path,
   close,
   done,
@@ -84,31 +82,20 @@ export function MemoryExcerpt({
   block: Block;
   number: number;
   docx: boolean;
+  pick?: ExcerptPick;
   path: string;
   close: () => void;
   done: (s: string) => void;
 }) {
   const original = block.source.trim();
-  const translation = (
-    docx
-      ? block.target
-          .replace(/<\/?[bi]>/g, "")
-          .replace(
-            /&(lt|gt|amp);/g,
-            (entity) => ({ "&lt;": "<", "&gt;": ">", "&amp;": "&" })[entity]!,
-          )
-      : block.target
-  ).trim();
-  const [source, setSource] = useState(original),
-    [target, setTarget] = useState(translation);
+  const translation = excerptPlain(block.target, docx).trim();
+  const [source, setSource] = useState(pick?.side === "source" ? pick.text : "");
+  const [target, setTarget] = useState(pick?.side === "target" ? pick.text : "");
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const whole = source.trim() === original && target.trim() === translation;
+  const whole = (!pick && !source && !target) || (source === original && target === translation);
   const valid =
-    !!source.trim() &&
-    !!target.trim() &&
-    original.includes(source.trim()) &&
-    translation.includes(target.trim());
+    whole || (!!source && !!target && original.includes(source) && translation.includes(target));
   return (
     <Modal
       title="Guardar na memória do projeto"
@@ -127,7 +114,11 @@ export function MemoryExcerpt({
             const { state } = await request<{ state: string }>(
               path + "/blocks/" + encodeURIComponent(block.id) + "/memory",
               "POST",
-              { source: source.trim(), target: target.trim(), base_target: block.target },
+              {
+                source: whole ? original : source,
+                target: whole ? translation : target,
+                base_target: block.target,
+              },
             );
             done(
               state === "existing"
@@ -145,12 +136,28 @@ export function MemoryExcerpt({
         }}
       >
         <p>
-          Segmento {number} · Mantém em cada campo apenas o texto que queres reutilizar. Também
-          podes selecionar uma passagem e escolher «Usar seleção».
+          Segmento {number} ·{" "}
+          {pick?.side === "source"
+            ? "Seleciona a tradução que corresponde ao excerto do original."
+            : pick?.side === "target"
+              ? "Seleciona o original que corresponde ao excerto da tradução."
+              : "Seleciona uma passagem em cada língua para guardar o par."}
         </p>
         <fieldset disabled={busy} className="excerpt-fields">
-          <ExcerptField label="Original" original={original} value={source} change={setSource} />
-          <ExcerptField label="Tradução" original={translation} value={target} change={setTarget} />
+          <ExcerptField
+            label="Original"
+            original={original}
+            value={source}
+            change={setSource}
+            initiallyPicked={pick?.side === "source"}
+          />
+          <ExcerptField
+            label="Tradução"
+            original={translation}
+            value={target}
+            change={setTarget}
+            initiallyPicked={pick?.side === "target"}
+          />
         </fieldset>
         {error && <Notice error>{error}</Notice>}
         <div className="actions">

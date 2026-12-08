@@ -1987,3 +1987,48 @@ kbd {
   color: var(--green);
   margin-top: 6px;
 }
+
+[data-excerpt-side] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.excerpt-bubble {
+  position: fixed;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 7px 12px;
+  border: 1px solid var(--gold);
+  border-radius: 7px;
+  background: var(--gold);
+  color: var(--rail);
+  box-shadow: 0 3px 14px #0005;
+  font-weight: 650;
+}
+.excerpt-bubble:hover,
+.excerpt-bubble:focus-visible {
+  background: var(--text);
+}
+.excerpt-chosen {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 12px;
+  margin: 4px 0;
+  border-inline-start: 2px solid var(--gold);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.excerpt-chosen svg {
+  align-self: flex-start;
+  color: var(--gold);
+}
+.excerpt-chosen span {
+  flex: 1;
+  white-space: pre-wrap;
+}
+.excerpt-field .text-action {
+  min-height: 44px;
+}

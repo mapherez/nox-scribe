@@ -62,12 +62,14 @@ function TextEditor({
   label,
   lang,
   disabled,
+  docx,
 }: {
   value: string;
   onChange: (s: string) => void;
   label: string;
   lang: string;
   disabled: boolean;
+  docx: boolean;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
@@ -80,6 +82,8 @@ function TextEditor({
   return (
     <textarea
       className="target-editor"
+      data-excerpt-side="target"
+      data-docx={docx}
       ref={ref}
       lang={lang}
       dir="auto"
@@ -100,6 +104,7 @@ export function SegmentRow({
   reader,
   locked,
   project,
+  docx,
   terms,
   choose,
   edit,
@@ -115,6 +120,7 @@ export function SegmentRow({
   reader: boolean;
   locked: boolean;
   project: Project;
+  docx?: boolean;
   terms: Term[];
   choose: (id: string) => void;
   edit: (b: Block, v: string) => void;
@@ -134,6 +140,7 @@ export function SegmentRow({
   return (
     <section
       id={"segment-" + b.id}
+      data-excerpt-block={!reader && !locked && value.trim() && !preview ? b.id : undefined}
       className={"segment" + (selected ? " selected" : "")}
       aria-label={"Segmento " + num}
       tabIndex={-1}
@@ -157,7 +164,7 @@ export function SegmentRow({
       </button>
       <div className="source prose" lang={project.source_lang}>
         <small className="mobile-label">Original · {language(project.source_lang)}</small>
-        <span dir="auto">
+        <span dir="auto" data-excerpt-side="source">
           <DocumentText text={b.meta?.rich_source ?? b.source} formatted={!!b.meta?.rich_source} />
         </span>
       </div>
@@ -168,7 +175,12 @@ export function SegmentRow({
             className={"target-preview prose" + (!value ? " placeholder" : "")}
             aria-label={"Abrir tradução do segmento " + num}
             lang={project.target_lang}
-            onClick={() => choose(b.id)}
+            data-excerpt-side="target"
+            onClick={(e) => {
+              const sel = window.getSelection();
+              if (sel && !sel.isCollapsed && e.currentTarget.contains(sel.anchorNode)) return;
+              choose(b.id);
+            }}
           >
             <DocumentText text={value || "Por traduzir"} formatted={b.meta?.kind === "docx"} />
           </button>
@@ -185,6 +197,7 @@ export function SegmentRow({
             value={value}
             onChange={(v) => edit(b, v)}
             disabled={locked}
+            docx={!!docx}
             lang={project.target_lang}
             label={"Tradução do segmento " + num}
           />
