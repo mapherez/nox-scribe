@@ -61,7 +61,9 @@ export function People({ user, projects }: { user: User; projects: Project[] }) 
       setPeople((old) => [...(old || []), added].sort((a, b) => a.email.localeCompare(b.email)));
       setEmail("");
       setSearch("");
-      setMessage("Colaborador adicionado. Podes agora atribuir-lhe projetos.");
+      setMessage(
+        "Colaborador adicionado à equipa. Atribui-lhe um projeto para poder trabalhar no Scribe.",
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -131,8 +133,8 @@ export function People({ user, projects }: { user: User; projects: Project[] }) 
           <div>
             <h2 id="add-person">Adicionar colaborador</h2>
             <p className="muted">
-              Usa o email Google autorizado no NoX Login. Podes atribuir projetos depois de
-              adicionar a pessoa à equipa.
+              Usa o email Google da pessoa. Depois de a adicionares à equipa, atribui-lhe os
+              projetos. A entrada requer autorização no NoX Login.
             </p>
           </div>
           <form className="invite-form" onSubmit={add}>
@@ -189,7 +191,7 @@ export function People({ user, projects }: { user: User; projects: Project[] }) 
                   <small>
                     {p.last_access
                       ? "Último acesso ao Scribe · " + timeLabel(p.last_access)
-                      : "Sem acesso registado no Scribe"}
+                      : "Ainda sem entrada registada no Scribe"}
                   </small>
                 )}
               </div>

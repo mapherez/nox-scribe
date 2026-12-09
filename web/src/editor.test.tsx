@@ -169,6 +169,7 @@ const doc: Doc = {
   progress: { total: 32, translated: 18, approved: 3, suggestions: 0 },
 };
 const shared = {
+  intake: { drafts: new Map(), guard: { current: null } },
   user: { Subject: "sam", Email: "sam@example.test", Name: "Sam", Owner: true, RenewLogin: false },
   docs: [doc],
   navigate: vi.fn(),

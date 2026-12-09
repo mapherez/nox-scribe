@@ -1,4 +1,33 @@
 import {
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  Check,
+  ChevronRight,
+  Database,
+  Download,
+  Eye,
+  FileText,
+  Folder,
+  History,
+  House,
+  Languages,
+  Menu,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Search as SearchIcon,
+  SlidersHorizontal,
+  Trash2,
+  TriangleAlert,
+  Undo2,
+  UsersRound,
+  X,
+} from "lucide-react";
+import {
   useEffect,
   useLayoutEffect,
   useRef,
@@ -8,75 +37,40 @@ import {
   type ReactNode,
 } from "react";
 import { readStored, routeHref, storeValue, type Navigate, type User } from "./workspace";
-export type IconName =
-  | "home"
-  | "folder"
-  | "book"
-  | "file"
-  | "search"
-  | "arrow"
-  | "back"
-  | "check"
-  | "menu"
-  | "collapse"
-  | "people"
-  | "trash"
-  | "settings"
-  | "translate"
-  | "undo"
-  | "history"
-  | "memory"
-  | "warning"
-  | "close"
-  | "download"
-  | "plus"
-  | "edit"
-  | "review"
-  | "chevron";
-const paths: Record<IconName, string> = {
-  home: "M3 10 12 3l9 7v11h-7v-7h-4v7H3z",
-  folder: "M2 6h7l2 2h11v12H2z",
-  book: "M12 5C8 3 5 3 2 4v15c3-1 6-1 10 1 4-2 7-2 10-1V4c-3-1-6-1-10 1zm0 0v15",
-  file: "M5 2h9l5 5v15H5z M14 2v6h5 M8 13h8 M8 17h6",
-  search: "M16 16l5 5 M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
-  arrow: "M3 12h17m-7-7 7 7-7 7",
-  back: "M21 12H4m7-7-7 7 7 7",
-  check: "m3 12 6 6L21 5",
-  menu: "M3 6h18M3 12h18M3 18h18",
-  collapse: "M3 4h18v16H3z M9 4v16m8-11-3 3 3 3",
-  people:
-    "M16 21v-2a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v2 M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M16 3a4 4 0 0 1 0 8 M17 14a5 5 0 0 1 4 5v2",
-  trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
-  settings: "M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10 M10 3v6m4 0v6M7 15v6",
-  translate: "M2 5h12M8 2v3m4 0c-.6 5-4 9-9 12m2-9c1 3 4 5 7 7m1 6 4-11 5 11m-7-4h5",
-  undo: "M9 5 3 11l6 6 M4 11h10a6 6 0 0 1 6 6v2",
-  history: "M3 4v6h6 M4 10a9 9 0 1 1 0 6 M12 7v6l4 2",
-  memory: "M3 6c0-5 18-5 18 0s-18 5-18 0zm0 0v12c0 5 18 5 18 0V6M3 12c0 5 18 5 18 0",
-  warning: "M12 3 2 21h20z M12 9v5m0 3v1",
-  close: "m5 5 14 14m0-14L5 19",
-  download: "M12 3v12m-5-5 5 5 5-5 M3 16v5h18v-5",
-  plus: "M12 3v18M3 12h18",
-  edit: "m4 16 12-12 4 4L8 20l-5 1z",
-  review: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
-  chevron: "m9 5 7 7-7 7",
+const icons = {
+  home: House,
+  folder: Folder,
+  book: BookOpen,
+  file: FileText,
+  search: SearchIcon,
+  arrow: ArrowRight,
+  back: ArrowLeft,
+  check: Check,
+  menu: Menu,
+  collapse: PanelLeftClose,
+  expand: PanelLeftOpen,
+  people: UsersRound,
+  trash: Trash2,
+  settings: SlidersHorizontal,
+  translate: Languages,
+  undo: Undo2,
+  history: History,
+  memory: Database,
+  warning: TriangleAlert,
+  close: X,
+  download: Download,
+  plus: Plus,
+  edit: Pencil,
+  review: Eye,
+  suggestion: MessageSquare,
+  retry: RotateCcw,
+  chevron: ChevronRight,
 };
+type IconName = keyof typeof icons;
+
 export function Icon({ name }: { name: IconName }) {
-  return (
-    <svg
-      aria-hidden="true"
-      focusable="false"
-      width="19"
-      height="19"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.55"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={paths[name]} />
-    </svg>
-  );
+  const LucideIcon = icons[name];
+  return <LucideIcon aria-hidden="true" focusable="false" size={19} strokeWidth={1.55} />;
 }
 export function Brand() {
   return (
@@ -96,7 +90,7 @@ const destinations = [
   ["settings", "Definições", "settings"],
   ["trash", "Lixo", "trash"],
 ] as const;
-export type Destination = (typeof destinations)[number][0];
+type Destination = (typeof destinations)[number][0];
 export function currentDestination(
   project: string | null,
   doc: string | null,
@@ -301,7 +295,7 @@ export function Shell({
                 storeValue(preference, !collapsed);
               }}
             >
-              <Icon name={collapsed ? "menu" : "collapse"} />
+              <Icon name={collapsed ? "expand" : "collapse"} />
             </button>
           </div>
           {items}
@@ -366,6 +360,51 @@ export function Modal({
 }
 export function Meter({ value, total, label }: { value: number; total: number; label: string }) {
   return <progress aria-label={label} max={total || 1} value={value} />;
+}
+export type EntriesPage<T> = { entries: T[]; page: number; page_size: number; total: number };
+export function MemoryPagination({
+  result,
+  change,
+  busy = false,
+}: {
+  result: EntriesPage<unknown>;
+  change: (page: number) => void;
+  busy?: boolean;
+}) {
+  const { page, page_size: size, total } = result;
+  if (!total) return null;
+  return (
+    <nav className="memory-pagination" aria-label="Páginas da memória">
+      {total > size && (
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="Página anterior"
+          title="Página anterior"
+          disabled={busy || page <= 1}
+          onClick={() => change(page - 1)}
+        >
+          <Icon name="back" />
+        </button>
+      )}
+      <span role="status">
+        {(page - 1) * size + 1}–{Math.min(page * size, total)} de {total}{" "}
+        {total === 1 ? "entrada" : "entradas"}
+      </span>
+      {total > size && (
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="Página seguinte"
+          title="Página seguinte"
+          disabled={busy || page * size >= total}
+          onClick={() => change(page + 1)}
+        >
+          <Icon name="arrow" />
+        </button>
+      )}
+    </nav>
+  );
 }
 export function Search({
   value,

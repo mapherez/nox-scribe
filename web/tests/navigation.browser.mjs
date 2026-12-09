@@ -389,7 +389,7 @@ test("navigation remains usable across workspace, document and administration sc
         await page.reload();
         const row = page.getByRole("listitem").filter({ hasText: "nova@example.test" });
         await row.getByText("1 projeto", { exact: true }).waitFor();
-        await row.getByText("Sem acesso registado no Scribe").waitFor();
+        await row.getByText("Ainda sem entrada registada no Scribe").waitFor();
         assert.equal(new URL(page.url()).search, "?page=people");
         assert.deepEqual(unexpected, []);
       } finally {
@@ -455,6 +455,7 @@ test("navigation remains usable across workspace, document and administration sc
         await scope.selectOption("");
         assert(await page.getByRole("button", { name: "Rever documento" }).isDisabled());
         await scope.selectOption("b");
+        await page.getByText("Opções da tarefa", { exact: true }).click();
         await thinking.selectOption("off");
         await page.getByRole("button", { name: "Rever esta secção" }).click();
         await page.getByText("A rever · Segmento 3").waitFor();
@@ -467,6 +468,7 @@ test("navigation remains usable across workspace, document and administration sc
         await scope.selectOption("a");
         await thinking.selectOption("on");
         await page.getByRole("button", { name: "Traduzir esta secção" }).click();
+        await page.getByText("Detalhes da tarefa", { exact: true }).click();
         await page.locator(".job-preview p").getByText("Liga", { exact: true }).waitFor();
         job.preview = "Liga o cabo";
         await page.getByText("Liga o cabo", { exact: true }).waitFor();
@@ -476,6 +478,7 @@ test("navigation remains usable across workspace, document and administration sc
         assert.equal(await page.locator("#segment-a1 .target-preview").innerText(), "Por traduzir");
         await capture(page, "traducao-por-seccao");
         await page.reload();
+        await page.getByText("Detalhes da tarefa", { exact: true }).click();
         await page.getByText("Liga o cabo", { exact: true }).waitFor();
         assert.equal(await scope.inputValue(), "a");
         doc.blocks[1] = { ...doc.blocks[1], target: "Liga o cabo.", status: "draft" };
@@ -633,17 +636,22 @@ test("navigation remains usable across workspace, document and administration sc
         await page.route("**/api/memories/project-atlas/entries?**", (route) => {
           const dest = new URL(route.request().url()).searchParams.get("destination");
           return route.fulfill({
-            json: [
-              {
-                id: "e1",
-                source: "Contents",
-                target: "Índice",
-                source_lang: "en",
-                target_lang: "pt",
-                origin_document: "manual",
-                ...(dest ? { promoted: shared.has(dest) } : {}),
-              },
-            ],
+            json: {
+              entries: [
+                {
+                  id: "e1",
+                  source: "Contents",
+                  target: "Índice",
+                  source_lang: "en",
+                  target_lang: "pt",
+                  origin_document: "manual",
+                  ...(dest ? { promoted: shared.has(dest) } : {}),
+                },
+              ],
+              page: 1,
+              page_size: 20,
+              total: 1,
+            },
           });
         });
         await page.route("**/promotions/e1", async (route) => {
@@ -788,6 +796,7 @@ test("navigation remains usable across workspace, document and administration sc
       });
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+      await page.getByText("Opções da tarefa", { exact: true }).click();
       const open = page.getByRole("button", { name: "Anular tradução ou revisão…" });
       await open.click();
       const dlg = page.getByRole("dialog", { name: "Anular tradução ou revisão" });
@@ -884,8 +893,12 @@ test("navigation remains usable across workspace, document and administration sc
         const save = dlg.getByRole("button", { name: "Guardar excerto" });
         assert(await save.isDisabled());
         await target.focus();
-        await target.press("End");
+        await target.evaluate((el) => el.setSelectionRange(el.value.length, el.value.length));
         for (let i = 0; i < "instalação".length; i++) await target.press("Shift+ArrowLeft");
+        assert.equal(
+          await target.evaluate((el) => el.value.slice(el.selectionStart, el.selectionEnd)),
+          "instalação",
+        );
         await dlg.getByText("instalação", { exact: true }).waitFor();
         await capture(page, "confirmar-par-memoria");
         await save.click();
@@ -952,6 +965,176 @@ test("navigation remains usable across workspace, document and administration sc
       }
     },
   );
+  await t.test("import source, files and queue filters survive back navigation", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      await page.goto(origin + "/?page=new-review");
+      await page.getByLabel("Original em texto").fill("A paragraph ready to review.");
+      await page.getByLabel("Tradução existente · escolher ficheiro").setInputFiles({
+        name: "texto-revisto.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("Um parágrafo para rever."),
+      });
+      await page.getByRole("link", { name: "Projetos", exact: true }).click();
+      await page.getByRole("heading", { name: "Projetos", exact: true }).waitFor();
+      await page.goBack();
+      assert.equal(
+        await page.getByLabel("Original em texto").inputValue(),
+        "A paragraph ready to review.",
+      );
+      await page.getByText("texto-revisto.txt", { exact: true }).waitFor();
+
+      let returning = false;
+      await page.route("**/api/documents", async (route) => {
+        if (returning) await new Promise((resolve) => setTimeout(resolve, 150));
+        return route.fulfill({
+          json: [
+            ...Array.from({ length: 22 }, (_, i) => ({
+              ...original,
+              id: "sample-" + i,
+              name: "Procedimento de instalação " + (i + 1),
+            })),
+            original,
+          ],
+        });
+      });
+      await page
+        .getByRole("navigation", { name: "Navegação principal" })
+        .getByRole("link", { name: "Tradução", exact: true })
+        .click();
+      const filter = page.getByRole("searchbox", { name: "Pesquisar documentos" });
+      await filter.fill("instalação");
+      await page.getByRole("combobox", { name: "Projeto", exact: true }).selectOption("atlas");
+      const manual = page.getByRole("link", { name: /Guia de instalação/ });
+      await manual.scrollIntoViewIfNeeded();
+      const listPosition = await page.evaluate(() => window.scrollY);
+      assert(listPosition > 0);
+      await manual.click();
+      await page.getByRole("heading", { name: "Guia de instalação", exact: true }).waitFor();
+      returning = true;
+      await page.goBack();
+      assert.equal(await filter.inputValue(), "instalação");
+      assert.equal(
+        await page.getByRole("combobox", { name: "Projeto", exact: true }).inputValue(),
+        "atlas",
+      );
+      await page.waitForFunction((y) => Math.abs(window.scrollY - y) <= 1, listPosition);
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  await t.test("mobile resources reflow and a failed review can resume", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      let discarded = false;
+      const term = {
+        id: "t1",
+        source: "Emergency shutdown procedure",
+        target: "Procedimento de paragem de emergência",
+        mode: "translate",
+        alternatives: ["Desligamento de emergência"],
+      };
+      await page.route("**/api/glossaries", (route) =>
+        route.fulfill({ json: [{ id: "g1", name: "Terminologia técnica" }] }),
+      );
+      await page.route("**/api/glossaries/g1/terms", (route) =>
+        route.fulfill({ json: discarded ? [] : [term] }),
+      );
+      await page.route("**/api/glossaries/g1/terms/t1/example", (route) =>
+        route.fulfill({ status: 204 }),
+      );
+      await page.route("**/api/trash/term/t1", (route) => {
+        if (route.request().method() === "GET")
+          return route.fulfill({ json: { kind: "term", name: term.source } });
+        discarded = true;
+        return route.fulfill({ status: 204 });
+      });
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(origin + "/?page=glossaries");
+      const remove = page.getByRole("button", { name: "Eliminar " + term.source });
+      await remove.waitFor();
+      await layout(page);
+      await capture(page, "auditoria-glossario-320");
+      await remove.click();
+      await page
+        .getByRole("dialog", { name: "Mover para o Lixo" })
+        .getByRole("button", { name: "Mover para o Lixo" })
+        .click();
+      await page.getByText("Este glossário ainda não tem termos.").waitFor();
+      assert(discarded);
+
+      await page.route("**/api/memories", (route) =>
+        route.fulfill({ json: [{ id: "editorial", name: "Editorial" }] }),
+      );
+      await page.route("**/api/memories/editorial/entries?**", (route) => {
+        const n = Number(new URL(route.request().url()).searchParams.get("page"));
+        return route.fulfill({
+          json: {
+            entries: [{ id: "e" + n, source: "Manual " + n, target: "Manual de operações " + n }],
+            page: n,
+            page_size: 20,
+            total: 105,
+          },
+        });
+      });
+      await page.goto(origin + "/?page=memories");
+      await page.getByText("1–20 de 105 entradas", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Página seguinte" }).click();
+      await page.getByText("21–40 de 105 entradas", { exact: true }).waitFor();
+      await page.getByText("Manual de operações 2", { exact: true }).waitFor();
+      await layout(page);
+
+      const job = {
+        id: "rev",
+        kind: "review",
+        status: "failed",
+        progress: 1,
+        total: 2,
+        error: "Limite atingido.",
+        resume_available: true,
+        scope_first_id: "s1",
+      };
+      await page.route("**/api/documents/report/jobs", (route) => route.fulfill({ json: [job] }));
+      await page.route("**/api/jobs/rev/resume", (route) => {
+        job.status = "queued";
+        return route.fulfill({ status: 204 });
+      });
+      await page.goto(origin + "/?project=atlas&document=report&page=reviews");
+      await page.getByRole("button", { name: "Escolher um intervalo menor" }).click();
+      assert.equal(await page.getByLabel("Do segmento", { exact: true }).inputValue(), "1");
+      await page.getByRole("button", { name: "Retomar tarefa" }).click();
+      await page.getByText("Em fila", { exact: true }).waitFor();
+      await page.route("**/api/documents/missing/jobs", (route) =>
+        route.fulfill({ status: 404, json: { error: "document unavailable" } }),
+      );
+      await page.route("**/api/documents/missing/blocks/s1", (route) =>
+        route.fulfill({ status: 404, json: { error: "document unavailable" } }),
+      );
+      const draftKey = "scribe:drafts:sample:missing";
+      await page.evaluate((key) => {
+        sessionStorage.setItem(
+          key,
+          JSON.stringify({
+            s1: { base: "Texto anterior", status: "edited", value: "Edição por guardar" },
+          }),
+        );
+      }, draftKey);
+      await page.goto(origin + "/?project=atlas&document=missing");
+      await page.getByRole("heading", { name: "Documento indisponível" }).waitFor();
+      await page.getByRole("link", { name: "Ver documentos do projeto" }).click();
+      await page.getByRole("heading", { name: "Atlas editorial" }).waitFor();
+      assert.match(
+        await page.evaluate((key) => sessionStorage.getItem(key), draftKey),
+        /Edição por guardar/,
+      );
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   await t.test("readers keep the navigation and only see authorized actions", async () => {
     const { context, page, unexpected } = await fixture(browser, false);
     try {

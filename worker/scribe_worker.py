@@ -339,7 +339,7 @@ def editable_block(block: dict) -> bool:
 
 def relevant_terms(db: sqlite3.Connection, project_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT source,target,alternatives,mode FROM glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)",
+        "SELECT source,target,alternatives,mode FROM live_glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)",
         (project_id,),
     )
     return [dict(row) for row in rows]

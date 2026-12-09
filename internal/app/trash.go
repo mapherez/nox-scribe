@@ -25,9 +25,10 @@ type trashItem struct {
 	Shared  []string       `json:"shared,omitempty"`
 }
 
-const descendants = `WITH RECURSIVE items(kind,id) AS (SELECT ?,? UNION SELECT e.kind,e.id FROM trash_edges e JOIN items i ON i.kind=e.parent_kind AND i.id=e.parent_id) `
-const permission = `(? OR (c.kind IN ('document','export') AND EXISTS (SELECT 1 FROM members m WHERE m.project_id=c.project_id AND m.role='editor' AND (m.subject=? OR (m.subject='' AND m.email=?)))) OR (c.kind IN ('memory','glossary','entry') AND c.owner=?))`
-const covered = `EXISTS(SELECT 1 FROM trash_contents x WHERE x.kind=c.kind AND x.id=c.id AND (x.root_kind<>c.kind OR x.root_id<>c.id))`
+const descendants = `WITH RECURSIVE items(kind,id) AS (SELECT ?,? UNION SELECT e.kind,e.id FROM trash_item_edges e JOIN items i ON i.kind=e.parent_kind AND i.id=e.parent_id) `
+const permission = `(? OR (c.kind IN ('document','export') AND EXISTS (SELECT 1 FROM members m WHERE m.project_id=c.project_id AND m.role='editor' AND (m.subject=? OR (m.subject='' AND m.email=?)))) OR (c.kind IN ('memory','glossary','entry','term') AND c.owner=?))`
+const covered = `(EXISTS(SELECT 1 FROM trash_contents x WHERE x.kind=c.kind AND x.id=c.id AND (x.root_kind<>c.kind OR x.root_id<>c.id))
+ OR (c.kind='term' AND EXISTS(SELECT 1 FROM glossary_terms t JOIN trash_contents x ON x.kind='glossary' AND x.id=t.glossary_id WHERE t.id=c.id)))`
 
 const bumpTrashVersion = "INSERT INTO config(key,value) VALUES('trash_version','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1"
 
@@ -70,7 +71,7 @@ func (s *server) changeTrash(w http.ResponseWriter, r *http.Request, p principal
 	defer tx.Rollback()
 	var project, owner string
 	var trashed bool
-	err = tx.QueryRow("SELECT c.name,c.project_id,c.owner,EXISTS(SELECT 1 FROM trash t WHERE t.id=c.id AND t.kind=c.kind) FROM trash_catalog c WHERE c.kind=? AND c.id=? AND NOT "+covered+" AND "+permission, i.Kind, i.ID, p.Owner, p.Subject, p.Email, p.Subject).Scan(&i.Name, &project, &owner, &trashed)
+	err = tx.QueryRow("SELECT c.name,c.project_id,c.owner,EXISTS(SELECT 1 FROM trash t WHERE t.id=c.id AND t.kind=c.kind) FROM trash_item_catalog c WHERE c.kind=? AND c.id=? AND NOT "+covered+" AND "+permission, i.Kind, i.ID, p.Owner, p.Subject, p.Email, p.Subject).Scan(&i.Name, &project, &owner, &trashed)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, 404, "Item indisponível.")
 		return
@@ -225,6 +226,7 @@ func purgeItem(tx *sql.Tx, i trashItem) error {
 		"DELETE FROM exports WHERE id IN (SELECT id FROM purge_set WHERE kind='export')",
 		"DELETE FROM memory_entries WHERE id IN (SELECT id FROM purge_set WHERE kind='entry')",
 		"DELETE FROM memories WHERE id IN (SELECT id FROM purge_set WHERE kind='memory')",
+		"DELETE FROM glossary_terms WHERE id IN (SELECT id FROM purge_set WHERE kind='term')",
 		"DELETE FROM glossaries WHERE id IN (SELECT id FROM purge_set WHERE kind='glossary')",
 		"DELETE FROM documents WHERE id IN (SELECT id FROM purge_set WHERE kind='document')",
 		"DELETE FROM projects WHERE id IN (SELECT id FROM purge_set WHERE kind='project')",

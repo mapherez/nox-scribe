@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { HttpError, request } from "./api";
 import { Editor, type LeaveGuard } from "./Editor";
 import { Resources } from "./Resources";
-import { Home, NewWork, ProjectView, WorkQueue } from "./WorkspaceViews";
+import { Home, NewWork, ProjectView, WorkQueue, type ImportDraft } from "./WorkspaceViews";
 import { Brand, currentDestination, Notice, Shell } from "./ui";
 import { People, Settings } from "./Administration";
 import { routeHref, type Doc, type Navigate, type Project, type User } from "./workspace";
@@ -13,9 +13,12 @@ import "./style.css";
 function useLocation(guard: LeaveGuard) {
   const [route, setRoute] = useState(() => new URLSearchParams(location.search));
   const accepted = useRef(location.pathname + location.search);
+  const positions = useRef(new Map<string, number>());
+  const restore = useRef<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(() => history.state?.scribeMenu === true);
   const openMenu = useCallback(() => {
-    if (!history.state?.scribeMenu) history.pushState({ scribeMenu: true }, "", location.href);
+    if (!history.state?.scribeMenu)
+      history.pushState({ ...history.state, scribeMenu: true }, "", location.href);
     setMenuOpen(true);
   }, []);
   const closeMenu = useCallback(() => {
@@ -29,6 +32,8 @@ function useLocation(guard: LeaveGuard) {
         if (history.state?.scribeMenu) closeMenu();
         return;
       }
+      positions.current.set(accepted.current, window.scrollY);
+      restore.current = null;
       if (history.state?.scribeMenu) history.replaceState(null, "", url);
       else history.pushState(null, "", url);
       setMenuOpen(false);
@@ -38,6 +43,8 @@ function useLocation(guard: LeaveGuard) {
     })();
   };
   useEffect(() => {
+    const previous = history.scrollRestoration;
+    history.scrollRestoration = "manual";
     const back = async () => {
       const url = location.pathname + location.search;
       setMenuOpen(history.state?.scribeMenu === true);
@@ -46,11 +53,17 @@ function useLocation(guard: LeaveGuard) {
         history.pushState(null, "", accepted.current);
         return;
       }
+      positions.current.set(accepted.current, window.scrollY);
+      restore.current = positions.current.get(url) ?? 0;
       accepted.current = url;
       setRoute(new URLSearchParams(location.search));
+      window.scrollTo(0, 0);
     };
     window.addEventListener("popstate", back);
-    return () => window.removeEventListener("popstate", back);
+    return () => {
+      window.removeEventListener("popstate", back);
+      history.scrollRestoration = previous;
+    };
   }, [guard]);
   const firstRender = useRef(true);
   useEffect(() => {
@@ -61,25 +74,42 @@ function useLocation(guard: LeaveGuard) {
     document.getElementById("content")?.focus({ preventScroll: true });
   }, [route]);
   return {
+    route,
     menuOpen,
     openMenu,
     closeMenu,
     projectId: route.get("project"),
     docId: route.get("document"),
     page: route.get("page"),
+    restore,
     navigate,
   };
 }
-export function App() {
+function App() {
   const guard: LeaveGuard = useRef(null);
-  const { projectId, docId, page, navigate, menuOpen, openMenu, closeMenu } = useLocation(guard);
+  const imports = useRef(new Map<string, ImportDraft>()).current;
+  const intake = { drafts: imports, guard };
+  const { route, projectId, docId, page, navigate, menuOpen, openMenu, closeMenu, restore } =
+    useLocation(guard);
+  useEffect(() => {
+    const before = (e: BeforeUnloadEvent) => {
+      if (imports.size === 0) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", before);
+    return () => window.removeEventListener("beforeunload", before);
+  }, [imports]);
   const [user, setUser] = useState<User | null>(null);
   const [trashRevision, setTrashRevision] = useState(0);
   const [trashMessage, setTrashMessage] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [projects, setProjects] = useState<Project[]>([]);
-  const [docs, setDocs] = useState<Doc[] | null>(null);
+  const [documentList, setDocumentList] = useState<{ route: URLSearchParams; items: Doc[] } | null>(
+    null,
+  );
+  const docs = documentList?.route === route ? documentList.items : null;
   const refresh = useCallback(async () => {
     const p = await request<Project[]>("/api/projects");
     setProjects(p);
@@ -117,7 +147,7 @@ export function App() {
         const d = await request<Doc[]>(
           projectId ? "/api/projects/" + projectId + "/documents" : "/api/documents",
         );
-        if (alive) setDocs(d);
+        if (alive) setDocumentList({ route, items: d });
       } catch (e) {
         if (alive) setError((e as Error).message);
       } finally {
@@ -128,13 +158,21 @@ export function App() {
           }, 8000);
       }
     };
-    setDocs(null);
     void load();
     return () => {
       alive = false;
       clearTimeout(timer);
     };
-  }, [user, docId, projectId, page, trashRevision]);
+  }, [user, route, docId, projectId, page, trashRevision]);
+  useEffect(() => {
+    if (docId || !docs || restore.current === null) return;
+    const frame = requestAnimationFrame(() => {
+      if (restore.current === null) return;
+      window.scrollTo(0, restore.current);
+      restore.current = null;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [docs, docId, restore]);
   const logout = (choose = false) => {
     void (async () => {
       try {
@@ -244,6 +282,7 @@ export function App() {
             page={page}
             refresh={refresh}
             setError={setError}
+            intake={intake}
           />
         ) : projectId || docId ? (
           <div className="empty">
@@ -258,7 +297,7 @@ export function App() {
             mode={page === "new-review" ? "review" : "translation"}
             projects={projects}
             navigate={navigate}
-            setError={setError}
+            intake={intake}
           />
         ) : active === "translations" || active === "reviews" ? (
           <WorkQueue

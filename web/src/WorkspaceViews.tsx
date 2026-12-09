@@ -1,5 +1,6 @@
 import { DeleteItem } from "./Trash";
-import { useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import type { LeaveGuard } from "./Editor";
 import { request } from "./api";
 import { ProjectSettings } from "./ProjectSettings";
 import { ThinkingSelect } from "./JobControls";
@@ -28,6 +29,17 @@ type Common = {
   refresh: () => Promise<void>;
   setError: ErrorHandler;
 };
+function useListState(field: "query" | "scope") {
+  const [value, setValue] = useState<string>(
+    () => globalThis.history?.state?.scribeList?.[field] ?? "",
+  );
+  const change = (next: string) => {
+    const state = history.state;
+    history.replaceState({ ...state, scribeList: { ...state?.scribeList, [field]: next } }, "");
+    setValue(next);
+  };
+  return [value, change] as const;
+}
 function ProjectForm({
   navigate,
   onClose,
@@ -228,14 +240,15 @@ export function ProjectView({
   page,
   refresh,
   setError,
-}: Omit<Common, "projects"> & { project: Project; page: string | null }) {
-  const [query, setQuery] = useState("");
+  intake,
+}: Omit<Common, "projects"> & { project: Project; page: string | null; intake: Intake }) {
+  const [query, setQuery] = useListState("query");
   const list = (docs || []).filter(
     (d) =>
       d.project_id === project.id && d.name.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
   );
   if (page === "new-document" && project.role !== "reader")
-    return <ImportDocument project={project} navigate={navigate} setError={setError} />;
+    return <ImportDocument project={project} navigate={navigate} intake={intake} />;
   const tabs = [
     ["", "Documentos"],
     ["project-resources", "Recursos associados"],
@@ -389,8 +402,8 @@ export function WorkQueue({
   navigate,
   user,
 }: Pick<Common, "projects" | "docs" | "navigate" | "user"> & { mode: "translation" | "review" }) {
-  const [query, setQuery] = useState("");
-  const [scope, setScope] = useState("");
+  const [query, setQuery] = useListState("query");
+  const [scope, setScope] = useListState("scope");
   const review = mode === "review",
     page = review ? "reviews" : "translations";
   const list = (docs || []).filter((d) => {
@@ -423,8 +436,12 @@ export function WorkQueue({
       <div className="toolbar queue-filters">
         <Search value={query} onChange={setQuery} label="Pesquisar documentos" />
         <label>
-          Projeto
-          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+          <span id="queue-project-label">Projeto</span>
+          <select
+            aria-labelledby="queue-project-label"
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+          >
             <option value="">Todos os projetos</option>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -477,8 +494,8 @@ export function NewWork({
   mode,
   projects,
   navigate,
-  setError,
-}: Pick<Common, "projects" | "navigate" | "setError"> & { mode: "translation" | "review" }) {
+  intake,
+}: Pick<Common, "projects" | "navigate"> & { mode: "translation" | "review"; intake: Intake }) {
   const writable = projects.filter((p) => p.role !== "reader");
   if (!writable.length)
     return (
@@ -498,11 +515,25 @@ export function NewWork({
       projects={writable}
       initialMode={mode}
       navigate={navigate}
-      setError={setError}
+      intake={intake}
     />
   );
 }
 type Format = "txt" | "md" | "docx";
+export type ImportDraft = {
+  mode: "translation" | "review";
+  thinking: Thinking;
+  whole: boolean;
+  projectId: string;
+  format: Format;
+  name: string;
+  nameEdited: boolean;
+  source: string;
+  target: string;
+  original: File | null;
+  translation: File | null;
+};
+type Intake = { drafts: Map<string, ImportDraft>; guard: LeaveGuard };
 function UploadField({
   label,
   file,
@@ -524,7 +555,7 @@ function UploadField({
       <label className="file-pick">
         <Icon name="file" />
         <span>
-          {file?.name || "Selecionar ficheiro"}
+          <span>{file?.name || "Selecionar ficheiro"}</span>
           <small>
             {file ? formatName(file.name.split(".").pop() || "") : "DOCX, TXT ou Markdown"}
           </small>
@@ -566,35 +597,67 @@ function ImportDocument({
   projects,
   initialMode,
   navigate,
-  setError,
+  intake: { drafts, guard },
 }: {
   project: Project;
   projects?: Project[];
   initialMode?: "translation" | "review";
   navigate: Navigate;
-  setError: ErrorHandler;
+  intake: Intake;
 }) {
-  const [mode, setMode] = useState<"translation" | "review">(initialMode || "translation");
-  const [thinking, setThinking] = useState<Thinking>("default");
-  const [whole, setWhole] = useState(false);
-  const [projectId, setProjectId] = useState(initialProject.id);
+  const key = initialMode || initialProject.id;
+  const [draft, setDraft] = useState<ImportDraft>(
+    () =>
+      drafts.get(key) ?? {
+        mode: initialMode || "translation",
+        thinking: "default",
+        whole: false,
+        projectId: initialProject.id,
+        format: "txt",
+        name: "",
+        nameEdited: false,
+        source: "",
+        target: "",
+        original: null,
+        translation: null,
+      },
+  );
+  const {
+    mode,
+    thinking,
+    whole,
+    projectId,
+    format,
+    name,
+    nameEdited,
+    source,
+    target,
+    original,
+    translation,
+  } = draft;
+  const change = (values: Partial<ImportDraft>) => setDraft((old) => ({ ...old, ...values }));
   const project = projects?.find((p) => p.id === projectId) || initialProject;
-  const [format, setFormat] = useState<Format>("txt");
-  const [name, setName] = useState("");
-  const [nameEdited, setNameEdited] = useState(false);
-  const [source, setSource] = useState("");
-  const [target, setTarget] = useState("");
-  const [original, setOriginal] = useState<File | null>(null);
-  const [translation, setTranslation] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState("");
+  const uploading = useRef(false);
+  useLayoutEffect(() => {
+    if (name || source || target || original || translation) drafts.set(key, draft);
+    else drafts.delete(key);
+  }, [draft, drafts, key, name, source, target, original, translation]);
+  useLayoutEffect(() => {
+    const canLeave = async () => !uploading.current;
+    guard.current = canLeave;
+    return () => {
+      if (guard.current === canLeave) guard.current = null;
+    };
+  }, [guard]);
   const fileFormat = (file: File) => {
     const ext = file.name.split(".").pop()?.toLowerCase();
     return ext === "markdown" ? "md" : ext;
   };
   function pickOriginal(file: File | null) {
     if (!file) {
-      setOriginal(null);
+      change({ original: null });
       return;
     }
     const f = fileFormat(file);
@@ -603,13 +666,15 @@ function ImportDocument({
       return;
     }
     setIssue("");
-    setFormat(f);
-    setOriginal(file);
-    if (!nameEdited) setName(file.name.replace(/\.[^.]+$/, ""));
+    change({
+      format: f,
+      original: file,
+      name: nameEdited ? name : file.name.replace(/\.[^.]+$/, ""),
+    });
   }
   const upload = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (busy) return;
+    if (uploading.current) return;
     setIssue("");
     if (!original && (!source.trim() || format === "docx")) {
       setIssue("Adiciona o original para continuar.");
@@ -638,6 +703,7 @@ function ImportDocument({
       if (translation) data.set("target_file", translation);
       else data.set("target_text", target);
     }
+    uploading.current = true;
     setBusy(true);
     try {
       const created = await request<{ id: string }>(
@@ -645,10 +711,13 @@ function ImportDocument({
         "POST",
         data,
       );
+      drafts.delete(key);
+      uploading.current = false;
       navigate(project.id, created.id, mode === "review" ? "reviews" : "translations");
     } catch (err) {
-      setError((err as Error).message);
+      setIssue((err as Error).message);
     } finally {
+      uploading.current = false;
       setBusy(false);
     }
   };
@@ -682,7 +751,7 @@ function ImportDocument({
         {projects && (
           <label>
             Projeto
-            <select value={project.id} onChange={(e) => setProjectId(e.target.value)}>
+            <select value={project.id} onChange={(e) => change({ projectId: e.target.value })}>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -701,7 +770,12 @@ function ImportDocument({
               ] as const
             ).map(([v, title]) => (
               <label key={v}>
-                <input type="radio" name="mode" checked={mode === v} onChange={() => setMode(v)} />
+                <input
+                  type="radio"
+                  name="mode"
+                  checked={mode === v}
+                  onChange={() => change({ mode: v })}
+                />
                 {title}
               </label>
             ))}
@@ -713,12 +787,12 @@ function ImportDocument({
           text={source}
           format={format}
           onFile={pickOriginal}
-          onText={setSource}
+          onText={(source) => change({ source })}
         />
         {!original && (
           <label>
             Formato do original
-            <select value={format} onChange={(e) => setFormat(e.target.value as Format)}>
+            <select value={format} onChange={(e) => change({ format: e.target.value as Format })}>
               <option value="txt">TXT</option>
               <option value="md">Markdown</option>
               <option value="docx">DOCX</option>
@@ -732,8 +806,8 @@ function ImportDocument({
               file={translation}
               text={target}
               format={format}
-              onFile={setTranslation}
-              onText={setTarget}
+              onFile={(translation) => change({ translation })}
+              onText={(target) => change({ target })}
             />
             <p className="muted">
               O original e a tradução devem ter os parágrafos e as tabelas na mesma ordem.
@@ -745,8 +819,7 @@ function ImportDocument({
           <input
             value={name}
             onChange={(e) => {
-              setName(e.target.value);
-              setNameEdited(!!e.target.value);
+              change({ name: e.target.value, nameEdited: !!e.target.value });
             }}
           />
         </label>
@@ -769,14 +842,26 @@ function ImportDocument({
         <fieldset className="intake-task">
           <legend>Depois de importar</legend>
           <label>
-            <input type="radio" name="scope" checked={!whole} onChange={() => setWhole(false)} />{" "}
+            <input
+              type="radio"
+              name="scope"
+              checked={!whole}
+              onChange={() => change({ whole: false })}
+            />{" "}
             Escolher secções no editor
           </label>
           <label>
-            <input type="radio" name="scope" checked={whole} onChange={() => setWhole(true)} />
+            <input
+              type="radio"
+              name="scope"
+              checked={whole}
+              onChange={() => change({ whole: true })}
+            />
             {mode === "review" ? "Rever o documento inteiro" : "Traduzir o documento inteiro"}
           </label>
-          {whole && <ThinkingSelect value={thinking} onChange={setThinking} />}
+          {whole && (
+            <ThinkingSelect value={thinking} onChange={(thinking) => change({ thinking })} />
+          )}
         </fieldset>
         <div className="actions">
           <button className="button primary" disabled={busy}>

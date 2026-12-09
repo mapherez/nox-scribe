@@ -85,4 +85,6 @@ O [workflow Release](.github/workflows/release.yml) só publica quando confirma 
 
 ## Atribuição
 
+A interface usa o pacote oficial [Lucide React](https://lucide.dev/guide/packages/lucide-react). [Licenças Lucide e Feather](web/public/licenses/lucide-react.txt).
+
 Este projeto usa o cliente Go de [nox-auth](https://github.com/mapherez/nox-auth), por mapherez, distribuído sob [CC BY-NC-SA 4.0](https://github.com/mapherez/nox-auth/blob/main/LICENSE). O nox-auth é um serviço separado e não está incluído na imagem do nox-scribe.

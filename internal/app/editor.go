@@ -139,7 +139,7 @@ func (s *server) projectTerms(w http.ResponseWriter, r *http.Request, p principa
 	if !s.requireProject(w, p, id, false) {
 		return
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.source,t.target,t.mode,g.name FROM glossary_terms t JOIN project_glossaries a ON a.glossary_id=t.glossary_id JOIN live_glossaries g ON g.id=t.glossary_id WHERE a.project_id=? ORDER BY t.source,g.name`, id)
+	rows, err := s.db.Query(`SELECT t.id,t.source,t.target,t.mode,g.name FROM live_glossary_terms t JOIN project_glossaries a ON a.glossary_id=t.glossary_id JOIN live_glossaries g ON g.id=t.glossary_id WHERE a.project_id=? ORDER BY t.source,g.name`, id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -169,7 +169,7 @@ func (s *server) termExample(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	var source string
-	if s.db.QueryRow("SELECT source FROM glossary_terms WHERE id=? AND glossary_id=?", r.PathValue("term"), glossary).Scan(&source) != nil {
+	if s.db.QueryRow("SELECT source FROM live_glossary_terms WHERE id=? AND glossary_id=?", r.PathValue("term"), glossary).Scan(&source) != nil {
 		writeError(w, 404, "Termo indisponível.")
 		return
 	}

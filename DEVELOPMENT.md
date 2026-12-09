@@ -21,7 +21,7 @@ A aprovação pertence ao commit de origem exato; não basta existir outro CI ve
 
 Os hooks ficam ativos com `npm run hooks:install` e são reinstalados no prepare npm. Os frontends com instalação separada também fazem a instalação quando os scripts da raiz estão presentes. Os builds de distribuição sem esses scripts saltam esta configuração.
 
-- Antes do commit: formatação automática do conteúdo preparado para commit, com Vite+ e os formatadores nativos; as correções entram automaticamente no stage. NoteX mantém as verificações SCSS; voice usa Ruff; PC Configurator usa as regras migradas para Vite+ e preserva os testes impactados.
+- Antes do commit, o hook formata os ficheiros preparados com Vite+, gofmt e Ruff e atualiza o stage.
 - Antes do push: `npm run prepush`, com as verificações próprias da stack. Um push composto apenas pelo pedido de release é reconhecido e deixa a aprovação para o GitHub, sem repetir os checks locais.
 - `npm run check`: `npm run check --prefix web && test -z "$(gofmt -l cmd internal)"`.
 - `NOX_SKIP_HOOKS=1` permite desativar os hooks num processo local; a aprovação obrigatória no GitHub continua ativa.
@@ -36,16 +36,15 @@ Os builds de publicação continuam necessários para incorporar a nova versão,
 
 ## Vite+ e formatação
 
-Interface em Vite+ 1.6.0, com formato/lint/tipos e staged checks. Build e 3 testes da interface passaram. Go e Python mantêm os seus runners.
+O Vite+ formata a interface e verifica lint e tipos. Go e Python usam os seus próprios executores de testes.
 
 - Formatar: `npm run format --prefix web`.
 - Verificar formato/lint/tipos JS/TS: `npm run check:code --prefix web`.
 - O hook formata o stage com Vite+ e as ferramentas nativas, incluindo CSS/SCSS e Go; push e CI verificam a mesma configuração.
 - Oxfmt usa espaços, LF e `insertFinalNewline: true`. Ficheiros gerados, dependências e outputs ficam excluídos.
 - A configuração VS Code na pasta `web` recomenda o Vite Plus Extension Pack e ativa formatação ao guardar. Instalar a extensão recomendada permite usar essa integração; os hooks funcionam pela CLI.
-- Go/Rust/Python continuam com as ferramentas próprias onde se aplicam.
 
-Os checks bloqueiam erros e problemas de formatação. Alguns projetos têm avisos de lint em código anterior, mantidos visíveis sem alterar silenciosamente o comportamento da aplicação. Documentação: [Vite+](https://viteplus.dev/guide/) · [Hooks](https://viteplus.dev/guide/commit-hooks).
+Os checks bloqueiam erros, avisos de lint na interface e problemas de formatação. [Vite+](https://viteplus.dev/guide/) · [Hooks](https://viteplus.dev/guide/commit-hooks)
 
 ## Automatic formatting
 

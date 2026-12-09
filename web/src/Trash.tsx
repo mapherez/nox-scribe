@@ -10,6 +10,7 @@ const names = {
   memory: "Memória",
   entry: "Entrada de memória",
   glossary: "Glossário",
+  term: "Termo de glossário",
 };
 type Kind = keyof typeof names;
 type Item = {
@@ -139,6 +140,7 @@ function Confirm({
 export function DeleteItem({
   kind,
   label = "Eliminar",
+  iconOnly = false,
   id,
   name,
   done = () => {},
@@ -146,23 +148,26 @@ export function DeleteItem({
 }: {
   kind: Kind;
   label?: string;
+  iconOnly?: boolean;
   id: string;
   name: string;
   done?: () => void;
   before?: () => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
-  const summary = kind === "entry" && name.length > 160 ? name.slice(0, 157) + "…" : name;
+  const summary =
+    (kind === "entry" || kind === "term") && name.length > 160 ? name.slice(0, 157) + "…" : name;
   return (
     <>
       <button
         type="button"
-        className="delete-item"
+        className={iconOnly ? "delete-item icon-btn" : "delete-item"}
         aria-label={label + " " + summary}
+        title={iconOnly ? label : undefined}
         onClick={() => setOpen(true)}
       >
         <Icon name="trash" />
-        {label}
+        {!iconOnly && label}
       </button>
       {open && (
         <Confirm

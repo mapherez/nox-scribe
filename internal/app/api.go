@@ -66,6 +66,8 @@ type job struct {
 	Preview          string  `json:"preview,omitempty"`
 	CompletedSeconds float64 `json:"completed_seconds,omitempty"`
 	Thinking         *bool   `json:"enable_thinking,omitempty"`
+	ScopeFirst       string  `json:"scope_first_id,omitempty"`
+	ResumeAvailable  bool    `json:"resume_available,omitempty"`
 }
 
 type jobOptions struct {
@@ -170,6 +172,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("POST /api/documents/{document}/jobs", s.protected(s.createJob))
 	m.HandleFunc("GET /api/documents/{document}/jobs", s.protected(s.listJobs))
 	m.HandleFunc("POST /api/jobs/{job}/cancel", s.protected(s.cancelJob))
+	m.HandleFunc("POST /api/jobs/{job}/resume", s.protected(s.resumeJob))
 	m.HandleFunc("GET /api/documents/{document}/exports", s.protected(s.listExports))
 	m.HandleFunc("GET /api/exports/{export}", s.protected(s.downloadExport))
 	m.HandleFunc("GET /api/glossaries", s.protected(s.listGlossaries))
@@ -1003,7 +1006,9 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	rows, err := s.db.Query(`SELECT j.id,j.document_id,j.kind,j.status,j.progress,j.total,j.error,j.model,
 		COALESCE(a.section_title,CASE WHEN j.status='queued' THEN json_extract(j.options,'$.section.title') END,''),
 		COALESCE(a.started,0),COALESCE(a.segment,0),COALESCE(a.segment_started,0),COALESCE(a.phase,''),COALESCE(a.preview,''),COALESCE(a.completed_seconds,0),
-		COALESCE(a.thinking,CASE WHEN j.status='queued' THEN json_extract(j.options,'$.enable_thinking') END)
+		COALESCE(a.thinking,json_extract(j.options,'$.enable_thinking')),
+		COALESCE(json_extract(j.options,'$.section.id'),''),
+		j.status='failed' AND j.kind IN ('translate','review') AND (j.progress=0 OR COALESCE(json_type(j.options,'$.blocks')='array',0))
 		FROM jobs j LEFT JOIN job_activity a ON a.job_id=j.id WHERE j.document_id=? ORDER BY j.created DESC,j.rowid DESC LIMIT 30`, id)
 	if err != nil {
 		dbError(w, err)
@@ -1013,7 +1018,7 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	out := []job{}
 	for rows.Next() {
 		var x job
-		if err := rows.Scan(&x.ID, &x.DocumentID, &x.Kind, &x.Status, &x.Progress, &x.Total, &x.Error, &x.Model, &x.Section, &x.Started, &x.Segment, &x.SegmentStarted, &x.Phase, &x.Preview, &x.CompletedSeconds, &x.Thinking); err != nil {
+		if err := rows.Scan(&x.ID, &x.DocumentID, &x.Kind, &x.Status, &x.Progress, &x.Total, &x.Error, &x.Model, &x.Section, &x.Started, &x.Segment, &x.SegmentStarted, &x.Phase, &x.Preview, &x.CompletedSeconds, &x.Thinking, &x.ScopeFirst, &x.ResumeAvailable); err != nil {
 			dbError(w, err)
 			return
 		}
@@ -1025,6 +1030,37 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, 200, out)
+}
+func (s *server) resumeJob(w http.ResponseWriter, r *http.Request, p principal) {
+	id := r.PathValue("job")
+	var project string
+	if err := s.db.QueryRow("SELECT project_id FROM jobs WHERE id=?", id).Scan(&project); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, 404, "Tarefa indisponível.")
+		} else {
+			dbError(w, err)
+		}
+		return
+	}
+	if !s.requireProject(w, p, project, true) {
+		return
+	}
+	// Reuse the saved work list and cursor so completed segments keep their history.
+	result, err := s.db.Exec(`UPDATE jobs AS j SET status='queued',error='',updated=unixepoch()
+	 WHERE j.id=? AND j.status='failed' AND j.kind IN ('translate','review')
+	 AND (j.progress=0 OR json_type(j.options,'$.blocks')='array')
+	 AND EXISTS (SELECT 1 FROM live_documents d WHERE d.id=j.document_id AND d.status='ready')
+	 AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.document_id=j.document_id AND
+	   (n.status IN ('queued','running','waiting_import') OR (n.kind=j.kind AND (n.created,n.rowid)>(j.created,j.rowid))))`, id)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		writeError(w, 409, "Esta tarefa já não pode ser retomada. Escolhe um intervalo no documento.")
+		return
+	}
+	w.WriteHeader(204)
 }
 func (s *server) cancelJob(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("job")

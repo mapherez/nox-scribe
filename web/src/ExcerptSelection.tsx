@@ -1,19 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Icon } from "./ui";
+import { plainDocumentText } from "./workspace";
 
 export type ExcerptPick = { side: "source" | "target"; text: string };
 type Pick = ExcerptPick & { block: string; rect: DOMRect; field: HTMLElement };
-
-export function excerptPlain(text: string, docx: boolean) {
-  return docx
-    ? text
-        .replace(/<\/?[bi]>/g, "")
-        .replace(
-          /&(lt|gt|amp);/g,
-          (entity) => ({ "&lt;": "<", "&gt;": ">", "&amp;": "&" })[entity]!,
-        )
-    : text;
-}
 
 // A textarea exposes character offsets but no DOM Range. Measure its text with
 // the same wrapping and scroll position, including selections made by keyboard.
@@ -108,7 +98,7 @@ function selectionIn(root: HTMLElement): Pick | null {
         if (end > a && end < b) end = a;
       }
     }
-    text = excerptPlain(area.value.slice(start, end), area.dataset.docx === "true").trim();
+    text = plainDocumentText(area.value.slice(start, end), area.dataset.docx === "true").trim();
     if (text) rect = textareaRect(area, start, end);
   }
   const block = field?.closest<HTMLElement>("[data-excerpt-block]")?.dataset.excerptBlock;

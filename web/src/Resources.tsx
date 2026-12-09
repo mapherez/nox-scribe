@@ -1,7 +1,7 @@
 import { DeleteItem } from "./Trash";
 import { useEffect, useState, type FormEvent } from "react";
 import { request } from "./api";
-import { Icon, Modal, Notice, Search } from "./ui";
+import { Icon, MemoryPagination, Modal, Notice, Search, type EntriesPage } from "./ui";
 import { language, type Named, type Term, type Project } from "./workspace";
 type Example = { document: string; number: number; source: string; target: string };
 type Entry = Term & { source_lang?: string; target_lang?: string };
@@ -18,6 +18,8 @@ export function Resources({
   const [id, setId] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
   const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [entryPage, setEntryPage] = useState<EntriesPage<Entry> | null>(null);
   const [selectedTerm, setSelectedTerm] = useState("");
   const [example, setExample] = useState<Example | null>(null);
   const [dialog, setDialog] = useState<"collection" | "term" | null>(null);
@@ -59,11 +61,14 @@ export function Resources({
       kind +
       "/" +
       id +
-      (glossary ? "/terms" : "/entries?q=" + encodeURIComponent(serverQuery));
-    request<Entry[]>(path)
+      (glossary
+        ? "/terms"
+        : "/entries?" + new URLSearchParams({ q: serverQuery, page: String(page) }));
+    request<Entry[] | EntriesPage<Entry>>(path)
       .then((items) => {
         if (alive) {
-          setEntries(items);
+          setEntries(Array.isArray(items) ? items : items.entries);
+          setEntryPage(Array.isArray(items) ? null : items);
           setLoaded(true);
         }
       })
@@ -76,7 +81,7 @@ export function Resources({
     return () => {
       alive = false;
     };
-  }, [id, kind, glossary, serverQuery, revision]);
+  }, [id, kind, glossary, serverQuery, page, revision]);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
@@ -153,6 +158,7 @@ export function Resources({
               onChange={(e) => {
                 setId(e.target.value);
                 setQuery("");
+                setPage(1);
               }}
             >
               {catalog.map((c) => (
@@ -166,13 +172,14 @@ export function Resources({
       )}
       {current && (
         <>
-          <div className="section-head">
+          <div className="section-head resource-head">
             <h2>{current.name}</h2>
             <div className="actions">
               <DeleteItem
                 kind={glossary ? "glossary" : "memory"}
                 id={id}
                 name={current.name}
+                iconOnly
                 done={() => {
                   setId("");
                   setEntries([]);
@@ -181,7 +188,10 @@ export function Resources({
               />
               <Search
                 value={query}
-                onChange={setQuery}
+                onChange={(value) => {
+                  setQuery(value);
+                  setPage(1);
+                }}
                 label={glossary ? "Pesquisar termo" : "Pesquisar traduções"}
               />
               {glossary && (
@@ -191,8 +201,8 @@ export function Resources({
               )}
             </div>
           </div>
-          <div className="table-scroll">
-            <table>
+          <div className="table-scroll resource-table">
+            <table role="table">
               <thead>
                 <tr>
                   <th>Original{project && " · " + language(project.source_lang)}</th>
@@ -205,10 +215,17 @@ export function Resources({
                   }
                 </tr>
               </thead>
-              <tbody>
+              <tbody role="rowgroup">
                 {filtered.map((e) => (
-                  <tr key={e.id} className={termId === e.id ? "selected-term" : undefined}>
-                    <td>
+                  <tr
+                    role="row"
+                    key={e.id}
+                    className={termId === e.id ? "selected-term" : undefined}
+                  >
+                    <td role="cell">
+                      <span className="resource-field-label" aria-hidden="true">
+                        Original
+                      </span>
                       {glossary ? (
                         <button
                           aria-pressed={termId === e.id}
@@ -221,8 +238,13 @@ export function Resources({
                         e.source
                       )}
                     </td>
-                    <td>{e.target}</td>
-                    <td className="meta">
+                    <td role="cell">
+                      <span className="resource-field-label" aria-hidden="true">
+                        Tradução
+                      </span>
+                      <span dir="auto">{e.target}</span>
+                    </td>
+                    <td role="cell" className="meta">
                       {glossary
                         ? e.mode === "preserve"
                           ? "Manter original"
@@ -234,38 +256,23 @@ export function Resources({
                         <small>Alternativas: {e.alternatives.join(", ")}</small>
                       )}
                     </td>
-                    {glossary ? (
-                      <td>
-                        <button
-                          className="text-action"
-                          aria-label={"Remover " + e.source}
-                          onClick={async () => {
-                            try {
-                              await request("/api/glossaries/" + id + "/terms/" + e.id, "DELETE");
-                              setRevision((x) => x + 1);
-                            } catch (err) {
-                              setError((err as Error).message);
-                            }
-                          }}
-                        >
-                          Remover
-                        </button>
-                      </td>
-                    ) : (
-                      <td>
-                        <DeleteItem
-                          kind="entry"
-                          id={e.id}
-                          name={e.source}
-                          done={() => setRevision((v) => v + 1)}
-                        />
-                      </td>
-                    )}
+                    <td role="cell" className="resource-row-action">
+                      <DeleteItem
+                        kind={glossary ? "term" : "entry"}
+                        id={e.id}
+                        name={e.source}
+                        iconOnly
+                        done={() => setRevision((v) => v + 1)}
+                      />
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          {loaded && !glossary && entryPage && (
+            <MemoryPagination result={entryPage} change={setPage} />
+          )}
           {glossary && example && (
             <section className="example">
               <h3>Exemplo no documento</h3>

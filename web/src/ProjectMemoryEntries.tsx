@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { request } from "./api";
 import { DeleteItem } from "./Trash";
+import { MemoryPagination, type EntriesPage } from "./ui";
 import { readStored, storeValue, type Named } from "./workspace";
 
 type Entry = {
@@ -30,20 +31,22 @@ export function ProjectMemoryEntries({
     null,
   );
   const [dismissedHint, setDismissedHint] = useState("");
-  const [pageSize, setPageSize] = useState(20);
-  const params = new URLSearchParams({ q: query });
+  const [page, setPage] = useState(1);
+  const params = new URLSearchParams({ q: query, page: String(page) });
   if (destination) params.set("destination", destination.id);
   const url = "/api/memories/project-" + encodeURIComponent(project) + "/entries?" + params;
-  const [result, setResult] = useState<{ url: string; entries?: Entry[]; error?: string } | null>(
-    null,
-  );
+  const [result, setResult] = useState<{
+    url: string;
+    data?: EntriesPage<Entry>;
+    error?: string;
+  } | null>(null);
   const inFlight = useRef(false);
   const prefix = useId();
   useEffect(() => {
     let current = true;
-    request<Entry[]>(url)
-      .then((entries) => {
-        if (current) setResult({ url, entries });
+    request<EntriesPage<Entry>>(url)
+      .then((data) => {
+        if (current) setResult({ url, data });
       })
       .catch(() => {
         if (current) setResult({ url, error: "Não foi possível carregar as entradas da memória." });
@@ -52,7 +55,8 @@ export function ProjectMemoryEntries({
       current = false;
     };
   }, [url, revision]);
-  const entries = result?.url === url ? result.entries : undefined;
+  const data = result?.url === url ? result.data : undefined;
+  const entries = data?.entries;
   async function toggle(entry: Entry) {
     if (!destination || inFlight.current || entry.promoted === undefined) return;
     inFlight.current = true;
@@ -67,12 +71,15 @@ export function ProjectMemoryEntries({
         entry.promoted ? "DELETE" : "PUT",
       );
       setResult((current) => {
-        if (current?.url !== url || !current.entries) return current;
+        if (current?.url !== url || !current.data) return current;
         return {
           ...current,
-          entries: current.entries.map((item) =>
-            item.id === entry.id ? { ...item, promoted } : item,
-          ),
+          data: {
+            ...current.data,
+            entries: current.data.entries.map((item) =>
+              item.id === entry.id ? { ...item, promoted } : item,
+            ),
+          },
         };
       });
       setFeedback({
@@ -95,7 +102,7 @@ export function ProjectMemoryEntries({
   }
   function changeFilter() {
     setFeedback(null);
-    setPageSize(20);
+    setPage(1);
   }
   return (
     <section className="promotion-section" aria-labelledby={prefix + "-heading"}>
@@ -162,7 +169,7 @@ export function ProjectMemoryEntries({
       ) : (
         <>
           <ul className="promotion-list">
-            {entries.slice(0, pageSize).map((entry) => {
+            {entries.map((entry) => {
               const target = destination?.name;
               const pending = busy === entry.id;
               const checked = entry.promoted === true;
@@ -239,16 +246,7 @@ export function ProjectMemoryEntries({
               );
             })}
           </ul>
-          {entries.length > pageSize && (
-            <button type="button" className="button" onClick={() => setPageSize((n) => n + 20)}>
-              Mostrar mais traduções
-            </button>
-          )}
-          {entries.length === 100 && pageSize >= 100 && (
-            <p className="promotion-help">
-              A mostrar os primeiros 100 resultados. Usa a pesquisa para encontrar outras traduções.
-            </p>
-          )}
+          {data && <MemoryPagination result={data} busy={!!busy} change={setPage} />}
         </>
       )}
     </section>

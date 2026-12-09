@@ -71,7 +71,7 @@ func makeQA(source, target, format, projectID string, s *server) []map[string]an
 			out = append(out, map[string]any{"type": entry.name, "message": fmt.Sprintf("%s: original %v; tradução %v.", entry.name, left, right)})
 		}
 	}
-	rows, err := s.db.Query("SELECT source,target,alternatives FROM glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)", projectID)
+	rows, err := s.db.Query("SELECT source,target,alternatives FROM live_glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)", projectID)
 	if err != nil {
 		return out
 	}

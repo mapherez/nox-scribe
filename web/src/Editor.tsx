@@ -1,4 +1,4 @@
-import { ExcerptSelection, excerptPlain, type ExcerptPick } from "./ExcerptSelection";
+import { ExcerptSelection, type ExcerptPick } from "./ExcerptSelection";
 import { MemoryExcerpt, SegmentMemory } from "./MemoryExcerpt";
 import { UndoTask } from "./UndoTask";
 import { DeleteItem } from "./Trash";
@@ -12,7 +12,7 @@ import {
   useSyncExternalStore,
   type MutableRefObject,
 } from "react";
-import { request, readIfChanged } from "./api";
+import { HttpError, request, readIfChanged } from "./api";
 import { Diff, SegmentRow } from "./Segments";
 import { ExportSheet } from "./ExportSheet";
 import { JobProgress, ThinkingSelect } from "./JobControls";
@@ -22,6 +22,7 @@ import {
   counts,
   editable,
   language,
+  plainDocumentText,
   sectionAt,
   positionKey,
   readingSizeKey,
@@ -102,6 +103,7 @@ export function Editor({
   const lastFullRead = useRef(0);
   const [versions, setVersions] = useState<Version[]>([]);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState<{ status?: number } | null>(null);
   const [message, setMessage] = useState("");
   const [activeId, setActiveId] = useState("");
   const [pinnedId, setPinnedId] = useState("");
@@ -188,8 +190,17 @@ export function Editor({
           current.current = d.value;
           setDoc(d.value);
         }
+        setLoadError(null);
       } catch (err) {
-        if (live.current && number === requestNumber.current) setError((err as Error).message);
+        if (!live.current || number !== requestNumber.current) return;
+        const status = err instanceof HttpError ? err.status : undefined;
+        if (!current.current || status === 401 || status === 403 || status === 404) {
+          lastFullRead.current = Date.now();
+          setLoadError({ status });
+          setPanel(null);
+          setExcerpt(null);
+        } else
+          setError("Não foi possível atualizar o documento. Mantivemos a versão que tens aberta.");
       }
     },
     [path, drafts],
@@ -217,9 +228,11 @@ export function Editor({
       drafts.dispose();
     };
   }, [refresh, drafts]);
+  const unavailable =
+    loadError?.status === 401 || loadError?.status === 403 || loadError?.status === 404;
   useEffect(() => {
     const flush = async () => {
-      if (reader) return true;
+      if (reader || unavailable) return true;
       if (lock.current) return false;
       const ok = await drafts.flush();
       if (!ok) setError("Resolve a edição pendente antes de sair do documento.");
@@ -233,12 +246,12 @@ export function Editor({
       }
     };
     window.addEventListener("beforeunload", before);
-    if (!reader && drafts.pending) void drafts.flush();
+    if (!reader && !unavailable && drafts.pending) void drafts.flush();
     return () => {
       if (guard.current === flush) guard.current = null;
       window.removeEventListener("beforeunload", before);
     };
-  }, [guard, reader, drafts]);
+  }, [guard, reader, drafts, unavailable]);
   useEffect(() => {
     let mounted = true;
     request<Term[]>("/api/projects/" + project.id + "/terms")
@@ -426,10 +439,10 @@ export function Editor({
       choose(active?.id || segments[0]?.id || "");
     } else choose(blockId || active?.id || segments[0]?.id || "");
   };
-  const selectFilter = (f: Filter, scope = scoped) => {
+  const selectFilter = (f: Filter, scope = scoped, focus = false) => {
     setFilter(f);
     const first = scope.find((b) => matches(b, f));
-    if (first) choose(first.id);
+    if (first) choose(first.id, focus);
   };
   const writing = async (fn: () => Promise<void>, { saveDrafts = true } = {}) => {
     if (reader || lock.current) return;
@@ -458,7 +471,9 @@ export function Editor({
       if (
         pick &&
         !(
-          pick.side === "source" ? saved.source : excerptPlain(saved.target, doc?.format === "docx")
+          pick.side === "source"
+            ? saved.source
+            : plainDocumentText(saved.target, doc?.format === "docx")
         ).includes(pick.text)
       ) {
         setError("O texto do segmento mudou. Volta a selecionar o excerto.");
@@ -557,6 +572,12 @@ export function Editor({
   const failed = jobs.find(
     (j, i) => j.status === "failed" && !jobs.slice(0, i).some((n) => n.kind === j.kind),
   );
+  const canApprove =
+    !!active &&
+    !locked &&
+    (active.status !== "approved" || !!drafts.draft(active.id)) &&
+    !proposal(active) &&
+    !!(drafts.draft(active.id)?.value ?? active.target).trim();
   const ready = doc?.status === "ready";
   useLayoutEffect(() => {
     const toolbar = toolbarRef.current;
@@ -618,7 +639,38 @@ export function Editor({
             {error}
           </Notice>
         )}
-        {!doc ? (
+        {loadError ? (
+          <section className="empty editor-unavailable">
+            <h1>{loadError.status === 401 ? "Sessão expirada" : "Documento indisponível"}</h1>
+            <p role="alert">
+              {loadError.status === 401
+                ? "Volta a entrar para continuar neste documento."
+                : loadError.status === 403 || loadError.status === 404
+                  ? "O documento pode ter sido movido para o Lixo ou o teu acesso pode ter mudado."
+                  : "Não foi possível abrir o documento. Tenta novamente."}
+            </p>
+            <div className="actions">
+              {loadError.status === 401 ? (
+                <a
+                  className="button"
+                  href={
+                    "/auth/nox/start?return_to=" +
+                    encodeURIComponent(location.pathname + location.search)
+                  }
+                >
+                  Entrar com NoX Login
+                </a>
+              ) : loadError.status !== 403 && loadError.status !== 404 ? (
+                <button className="button" onClick={() => void refresh()}>
+                  Tentar novamente
+                </button>
+              ) : null}
+              <RouteLink className="button" project={project.id} navigate={navigate}>
+                Ver documentos do projeto
+              </RouteLink>
+            </div>
+          </section>
+        ) : !doc ? (
           <p className="empty" role="status">
             A abrir documento…
           </p>
@@ -729,10 +781,57 @@ export function Editor({
                     Voltar à importação
                   </button>
                 )}
+                {!reader && ready && (failed.kind === "translate" || failed.kind === "review") && (
+                  <div className="actions recovery-actions">
+                    {failed.resume_available && (
+                      <button
+                        className="button"
+                        disabled={!!running || locked}
+                        onClick={() =>
+                          void writing(async () => {
+                            await request("/api/jobs/" + failed.id + "/resume", "POST");
+                            await refresh();
+                          })
+                        }
+                      >
+                        <Icon name="retry" />
+                        Retomar tarefa
+                      </button>
+                    )}
+                    {segments.length > 1 && (
+                      <button
+                        className="text-action"
+                        onClick={() => {
+                          const firstId = failed.scope_first_id || active?.id || segments[0].id;
+                          const first = String(numbers.get(firstId) || 1);
+                          openSection("@range");
+                          setRangeStart(first);
+                          setRangeEnd(first);
+                          setThinking(
+                            failed.enable_thinking == null
+                              ? "default"
+                              : failed.enable_thinking
+                                ? "on"
+                                : "off",
+                          );
+                          requestAnimationFrame(() =>
+                            document.getElementById("task-range-start")?.focus(),
+                          );
+                        }}
+                      >
+                        Escolher um intervalo menor
+                      </button>
+                    )}
+                  </div>
+                )}
               </Notice>
             )}
             {ready && (segments.length > 1 || !reader) && (
-              <div className="task-controls" role="group" aria-label="Trabalho no documento">
+              <div
+                className={"task-controls" + (running ? " is-running" : "")}
+                role="group"
+                aria-label="Trabalho no documento"
+              >
                 {segments.length > 1 && (
                   <label className="task-choice scope-choice">
                     <span>Trabalhar em</span>
@@ -756,6 +855,7 @@ export function Editor({
                     <label className="task-choice">
                       Do segmento
                       <input
+                        id="task-range-start"
                         type="number"
                         min={1}
                         max={segments.length}
@@ -777,7 +877,6 @@ export function Editor({
                 )}
                 {!reader && (
                   <>
-                    <ThinkingSelect value={thinking} onChange={setThinking} />
                     <div className="task-actions">
                       {doc.mode === "translation" && (
                         <button
@@ -801,21 +900,38 @@ export function Editor({
                       >
                         Rever {scopeName}
                       </button>
-                      <button
-                        type="button"
-                        className="button"
-                        disabled={!!running || locked}
-                        title={
-                          running
-                            ? "Aguarda que a tarefa termine."
-                            : "Ver as traduções e revisões que podes anular neste documento."
-                        }
-                        onClick={() => void writing(async () => setPanel("undo"))}
-                      >
-                        <Icon name="undo" />
-                        {doc.mode === "review" ? "Anular revisão…" : "Anular tradução ou revisão…"}
-                      </button>
                     </div>
+                    <details className="task-settings">
+                      <summary>
+                        <Icon name="settings" />
+                        Opções da tarefa
+                        {thinking !== "default" && (
+                          <span className="muted">
+                            {" "}
+                            · Thinking {thinking === "on" ? "ativo" : "inativo"}
+                          </span>
+                        )}
+                      </summary>
+                      <div className="task-settings-body">
+                        <ThinkingSelect value={thinking} onChange={setThinking} />
+                        <button
+                          type="button"
+                          className="text-action"
+                          disabled={!!running || locked}
+                          title={
+                            running
+                              ? "Aguarda que a tarefa termine."
+                              : "Ver as traduções e revisões que podes anular neste documento."
+                          }
+                          onClick={() => void writing(async () => setPanel("undo"))}
+                        >
+                          <Icon name="undo" />
+                          {doc.mode === "review"
+                            ? "Anular revisão…"
+                            : "Anular tradução ou revisão…"}
+                        </button>
+                      </div>
+                    </details>
                   </>
                 )}
                 {customRange && !validRange && (
@@ -989,7 +1105,7 @@ export function Editor({
                     </button>
                   </nav>
                 )}
-                <footer className="editor-footer">
+                <footer className={"editor-footer" + (canApprove ? " can-approve" : "")}>
                   <div>
                     <span className="muted">
                       {active ? "Segmento " + activeNumber + " de " + progress.total : ""}
@@ -999,12 +1115,7 @@ export function Editor({
                   {!reader && active && (
                     <button
                       className="button primary"
-                      disabled={
-                        locked ||
-                        (active.status === "approved" && !drafts.draft(active.id)) ||
-                        !!proposal(active) ||
-                        !(drafts.draft(active.id)?.value ?? active.target).trim()
-                      }
+                      disabled={!canApprove}
                       aria-keyshortcuts="Control+Enter Meta+Enter"
                       onClick={approve}
                     >
@@ -1017,7 +1128,7 @@ export function Editor({
           </>
         )}
       </div>
-      {ready && !reader && !locked && !panel && !excerpt && (
+      {ready && !loadError && !reader && !locked && !panel && !excerpt && (
         <ExcerptSelection root={workspaceRef} choose={openExcerpt} />
       )}
       {excerpt && doc && !reader && (
@@ -1079,7 +1190,7 @@ export function Editor({
                 setPanel(null);
                 setSectionId("");
                 setQuery("");
-                selectFilter(f, segments);
+                selectFilter(f, segments, true);
               }}
               onDeleted={() => void refresh()}
               onExport={() => start("export")}

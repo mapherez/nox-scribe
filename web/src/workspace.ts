@@ -26,7 +26,7 @@ export type Term = {
   name?: string;
   alternatives?: string[];
 };
-export type QA = { type: string; message: string; dismissed?: boolean; reason?: string };
+type QA = { type: string; message: string; dismissed?: boolean; reason?: string };
 export type Block = {
   id: string;
   source: string;
@@ -74,6 +74,8 @@ export type Job = {
   preview?: string;
   completed_seconds?: number;
   enable_thinking?: boolean;
+  scope_first_id?: string;
+  resume_available?: boolean;
 };
 export type Version = { id: string; format: string; created: number; filename: string };
 export type Change = {
@@ -119,6 +121,19 @@ export function language(code: string) {
 export function formatName(format: string) {
   return format === "md" ? "Markdown" : format.toUpperCase();
 }
+const docxEntities = { "&lt;": "<", "&gt;": ">", "&amp;": "&" };
+
+export function decodeDocxEntities(text: string) {
+  return text.replace(
+    /&(?:lt|gt|amp);/g,
+    (entity) => docxEntities[entity as keyof typeof docxEntities],
+  );
+}
+
+export function plainDocumentText(text: string, docx: boolean) {
+  return docx ? decodeDocxEntities(text.replace(/<\/?[bi]>/g, "")) : text;
+}
+
 export function editable(b: Block) {
   return (
     !!b.source.trim() &&
@@ -183,7 +198,7 @@ export const positionKey = (user: string, doc = "") =>
   "scribe:position:" + encodeURIComponent(user) + ":" + doc;
 export const timeLabel = (seconds: number) =>
   new Date(seconds * 1000).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" });
-export type Part = { type: "same" | "add" | "remove"; text: string };
+type Part = { type: "same" | "add" | "remove"; text: string };
 export function wordDiff(before: string, after: string): Part[] {
   const tokens = (value: string) => value.match(/[\p{L}\p{M}\p{N}]+|\s+|[^\s]/gu) || [];
   const a = tokens(before),

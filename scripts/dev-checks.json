@@ -1,7 +1,5 @@
 {
   "policy": "scripts/release-policy.mjs",
-  "go": true,
-  "vite": ["web"],
   "check": [
     {
       "command": "npm",

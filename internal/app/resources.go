@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -55,7 +56,7 @@ func (s *server) listTerms(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 404, "glossary unavailable")
 		return
 	}
-	rows, err := s.db.Query("SELECT id,source,target,alternatives,mode FROM glossary_terms WHERE glossary_id=? ORDER BY source", id)
+	rows, err := s.db.Query("SELECT id,source,target,alternatives,mode FROM live_glossary_terms WHERE glossary_id=? ORDER BY source", id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -106,8 +107,20 @@ func (s *server) deleteTerm(w http.ResponseWriter, r *http.Request, p principal)
 		writeError(w, 404, "glossary unavailable")
 		return
 	}
-	s.db.Exec("DELETE FROM glossary_terms WHERE id=? AND glossary_id=?", r.PathValue("term"), id)
-	w.WriteHeader(204)
+	var term string
+	if err := s.db.QueryRow("SELECT id FROM live_glossary_terms WHERE id=? AND glossary_id=?", r.PathValue("term"), id).Scan(&term); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, 404, "Termo indisponível.")
+		} else {
+			dbError(w, err)
+		}
+		return
+	}
+	move := r.Clone(r.Context())
+	move.Method = http.MethodPost
+	move.SetPathValue("kind", "term")
+	move.SetPathValue("item", term)
+	s.changeTrash(w, move, p)
 }
 
 func (s *server) listMemories(w http.ResponseWriter, r *http.Request, p principal) {
@@ -172,14 +185,41 @@ func (s *server) listMemoryEntries(w http.ResponseWriter, r *http.Request, p pri
 		promoted = "EXISTS (SELECT 1 FROM live_entries dst WHERE dst.memory_id=? AND " + samePromotion + ")"
 		args = append(args, destination)
 	}
-	query := "SELECT src.id,src.source_lang,src.target_lang,src.source,src.target,src.origin_document," + promoted + " FROM live_entries src WHERE src.memory_id=?"
+	from := " FROM live_entries src WHERE src.memory_id=?"
 	args = append(args, id)
 	if needle != "" {
-		query += " AND (src.source LIKE ? OR src.target LIKE ?)"
+		from += " AND (src.source LIKE ? OR src.target LIKE ?)"
 		args = append(args, "%"+needle+"%", "%"+needle+"%")
 	}
-	query += " ORDER BY src.created DESC,src.id LIMIT 100"
-	rows, err := s.db.Query(query, args...)
+	page, total, size := 0, 0, 100
+	if rawPage := r.URL.Query().Get("page"); rawPage != "" {
+		var err error
+		page, err = strconv.Atoi(rawPage)
+		if err != nil || page < 1 || page > 100_000_000 {
+			writeError(w, 400, "Página inválida.")
+			return
+		}
+		size = 20
+	}
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	if page > 0 {
+		filterArgs := args
+		if destination != "" {
+			filterArgs = args[1:]
+		}
+		if err = tx.QueryRow("SELECT count(*)"+from, filterArgs...).Scan(&total); err != nil {
+			dbError(w, err)
+			return
+		}
+		page = min(page, max(1, (total+size-1)/size))
+	}
+	query := "SELECT src.id,src.source_lang,src.target_lang,src.source,src.target,src.origin_document," + promoted + from + " ORDER BY src.created DESC,src.id LIMIT ? OFFSET ?"
+	rows, err := tx.Query(query, append(args, size, max(0, page-1)*size)...)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -201,6 +241,10 @@ func (s *server) listMemoryEntries(w http.ResponseWriter, r *http.Request, p pri
 	}
 	if err := rows.Err(); err != nil {
 		dbError(w, err)
+		return
+	}
+	if page > 0 {
+		writeJSON(w, 200, map[string]any{"entries": out, "total": total, "page": page, "page_size": size})
 		return
 	}
 	writeJSON(w, 200, out)

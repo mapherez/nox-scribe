@@ -1,8 +1,8 @@
-import { excerptPlain, type ExcerptPick } from "./ExcerptSelection";
+import type { ExcerptPick } from "./ExcerptSelection";
 import { useEffect, useRef, useState } from "react";
 import { request } from "./api";
 import { Icon, Modal, Notice } from "./ui";
-import type { Block } from "./workspace";
+import { plainDocumentText, type Block } from "./workspace";
 
 function ExcerptField({
   label,
@@ -88,7 +88,7 @@ export function MemoryExcerpt({
   done: (s: string) => void;
 }) {
   const original = block.source.trim();
-  const translation = excerptPlain(block.target, docx).trim();
+  const translation = plainDocumentText(block.target, docx).trim();
   const [source, setSource] = useState(pick?.side === "source" ? pick.text : "");
   const [target, setTarget] = useState(pick?.side === "target" ? pick.text : "");
   const [busy, setBusy] = useState(false),

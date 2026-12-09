@@ -45,7 +45,7 @@ function fixture(t) {
   const fixturePolicy = { ...policy };
   delete fixturePolicy.optionsPath;
   writeFileSync(join(directory, "scripts/format-policy.json"), JSON.stringify(fixturePolicy));
-  writeFileSync(join(directory, "scripts/dev-checks.json"), '{"check":[],"vite":[]}');
+  writeFileSync(join(directory, "scripts/dev-checks.json"), '{"check":[]}');
   writeFileSync(join(directory, "package.json"), "{}");
   symlinkSync(join(root, "node_modules"), join(directory, "node_modules"), "junction");
   writeFileSync(join(directory, ".gitignore"), "node_modules/\nscripts/\npackage.json\n");

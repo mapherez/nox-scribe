@@ -1,6 +1,5 @@
 import json
 import io
-import sqlite3
 import tempfile
 import unittest
 import zipfile
@@ -61,6 +60,7 @@ class WorkerTests(unittest.TestCase):
         CREATE VIEW live_memories AS SELECT * FROM memories;
         CREATE VIEW live_entries AS SELECT * FROM memory_entries;
         CREATE TABLE glossary_terms(source TEXT, target TEXT, alternatives TEXT, mode TEXT, glossary_id TEXT);
+        CREATE VIEW live_glossary_terms AS SELECT * FROM glossary_terms;
         CREATE TABLE project_glossaries(project_id TEXT, glossary_id TEXT);
         CREATE TABLE memories(id TEXT, name TEXT);
         CREATE TABLE project_memories(project_id TEXT, memory_id TEXT);

@@ -8,19 +8,15 @@ const config = JSON.parse(readFileSync(new URL("./dev-checks.json", import.meta.
 process.chdir(root);
 const git = (...args) =>
   execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-function run(command, args, cwd = root, input) {
+function run(command, args, cwd = root) {
   const result = spawnSync(command, args, {
     cwd,
-    input,
-    encoding: "utf8",
-    stdio: input === undefined ? "inherit" : ["pipe", "pipe", "inherit"],
+    stdio: "inherit",
     shell: process.platform === "win32" && command === "npm",
   });
   if (result.error || result.status !== 0)
     throw new Error(result.error?.message ?? `${command} failed (${result.status}).`);
-  return result.stdout;
 }
-const npm = (args, cwd) => run("npm", args, cwd);
 
 async function releaseOnlyPush() {
   if (process.stdin.isTTY) return false;
@@ -41,15 +37,6 @@ async function releaseOnlyPush() {
   )
     return false;
   const policy = await import(pathToFileURL(join(root, config.policy)).href);
-  if (config.yard) {
-    const { requestedRelease } = await import(
-      pathToFileURL(join(root, "scripts/release-request.mjs")).href
-    );
-    const ref = refs.find(([localRef]) => localRef.startsWith("refs/heads/"))?.[0];
-    if (!ref || !requestedRelease({ revision: sha, ref, event: "push" })) return false;
-    policy.assertVersionOnly(sha);
-    return true;
-  }
   return Boolean(policy.releaseRequest(root, sha));
 }
 
@@ -59,29 +46,12 @@ async function main() {
   if (mode === "commit") {
     const { formatFiles } = await import("./format-files.mjs");
     await formatFiles({ staged: true });
-    const files = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
-      .split("\0")
-      .filter(Boolean);
-    if (config.husky && files.some((path) => /\.(?:[cm]?js|jsx|tsx?)$/.test(path)))
-      run("sh", [".husky/pre-commit"]);
-    if (files.some((path) => path.endsWith(".py")) && config.python) {
-      run("uv", [
-        "run",
-        "--frozen",
-        "ruff",
-        "check",
-        ...files.filter((path) => path.endsWith(".py")),
-      ]);
-    }
-    if (files.some((path) => path.endsWith(".scss")) && config.styles) npm(["run", "check:styles"]);
-    if (config.impactedTests && files.some((path) => /\.(?:[cm]?js|jsx|tsx?)$/.test(path)))
-      run(process.execPath, ["scripts/run-impacted-tests.mjs"]);
   } else if (mode === "push") {
     if (await releaseOnlyPush()) {
       console.log("Version-only release: GitHub will verify and reuse approved source CI.");
       return;
     }
-    npm(["run", "prepush"]);
+    run("npm", ["run", "prepush"]);
   } else if (mode === "check" || mode === "format") {
     const { formatFiles } = await import("./format-files.mjs");
     if (mode === "format") await formatFiles();

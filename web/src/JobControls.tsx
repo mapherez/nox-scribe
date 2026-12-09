@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Meter } from "./ui";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Icon, Meter } from "./ui";
 import type { Job, Thinking } from "./workspace";
 
 export function ThinkingSelect({
@@ -9,19 +9,24 @@ export function ThinkingSelect({
   value: Thinking;
   onChange: (value: Thinking) => void;
 }) {
+  const help = useId();
   return (
-    <label className="task-choice">
-      <span>Thinking</span>
+    <div className="task-choice">
+      <label htmlFor={help + "-select"}>Thinking</label>
       <select
+        id={help + "-select"}
         value={value}
-        title="O oMLX aplica esta opção nos modelos compatíveis."
+        aria-describedby={help}
         onChange={(e) => onChange(e.target.value as Thinking)}
       >
         <option value="default">Predefinição do modelo</option>
         <option value="on">Ativado</option>
         <option value="off">Desativado</option>
       </select>
-    </label>
+      <small id={help} className="muted">
+        Nos modelos compatíveis, pode melhorar a revisão e aumentar o tempo de resposta.
+      </small>
+    </div>
   );
 }
 
@@ -98,7 +103,7 @@ export function JobProgress({
         </strong>
         {cancel && (active || queued) && (
           <button className="text-action" onClick={cancel}>
-            Cancelar tarefa
+            <Icon name="close" /> Cancelar tarefa
           </button>
         )}
       </div>
@@ -112,37 +117,51 @@ export function JobProgress({
             Segmentos concluídos · {job.progress} de {job.total}
           </span>
         )}
+        {!!remaining && <span>Cerca de {duration(remaining)} para terminar</span>}
       </div>
       {active && job.total > 0 && <Meter value={job.progress} total={job.total} label={label} />}
-      {ai && (
-        <div className="job-details">
-          {active && !!job.started && <span>Tempo decorrido · {duration(now - job.started)}</span>}
-          {job.status === "done" && !!job.completed_seconds && (
-            <span>
-              Tempo de processamento ·{" "}
-              {job.completed_seconds < 1 ? "<1 s" : duration(job.completed_seconds)}
-            </span>
+      {ai && (active || !!job.completed_seconds || job.enable_thinking != null) && (
+        <details
+          className="job-more"
+          onToggle={(e) => {
+            const el = previewElement.current;
+            if (e.currentTarget.open && el && following.current) el.scrollTop = el.scrollHeight;
+          }}
+        >
+          <summary>
+            <Icon name="chevron" /> Detalhes da tarefa
+          </summary>
+          <div className="job-details">
+            {active && !!job.started && (
+              <span>Tempo decorrido · {duration(now - job.started)}</span>
+            )}
+            {job.status === "done" && !!job.completed_seconds && (
+              <span>
+                Tempo de processamento ·{" "}
+                {job.completed_seconds < 1 ? "<1 s" : duration(job.completed_seconds)}
+              </span>
+            )}
+            {job.enable_thinking != null && (
+              <span>Thinking pedido · {job.enable_thinking ? "Ativado" : "Desativado"}</span>
+            )}
+          </div>
+          {active && job.kind === "translate" && job.preview && (
+            <div className="job-preview">
+              <small>Tradução em curso · pré-visualização</small>
+              <p
+                dir="auto"
+                ref={previewElement}
+                tabIndex={0}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 3;
+                }}
+              >
+                {job.preview}
+              </p>
+            </div>
           )}
-          {!!remaining && <span>Cerca de {duration(remaining)} para terminar</span>}
-          {job.enable_thinking != null && (
-            <span>Thinking pedido · {job.enable_thinking ? "Ativado" : "Desativado"}</span>
-          )}
-        </div>
-      )}
-      {active && job.kind === "translate" && job.preview && (
-        <div className="job-preview">
-          <small>Tradução em curso · pré-visualização</small>
-          <p
-            dir="auto"
-            ref={previewElement}
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 3;
-            }}
-          >
-            {job.preview}
-          </p>
-        </div>
+        </details>
       )}
     </section>
   );

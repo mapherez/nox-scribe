@@ -1,7 +1,14 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./ui";
-import { language, proposal, wordDiff, type Block, type Project, type Term } from "./workspace";
-const entities: Record<string, string> = { lt: "<", gt: ">", amp: "&" };
+import {
+  decodeDocxEntities,
+  language,
+  proposal,
+  wordDiff,
+  type Block,
+  type Project,
+  type Term,
+} from "./workspace";
 const reviewLabels: Record<string, string> = {
   meaning: "Sentido",
   terminology: "Terminologia",
@@ -49,7 +56,7 @@ function DocumentText({ text, formatted }: { text: string; formatted: boolean })
             italic = Math.max(0, italic - 1);
             return null;
         }
-        const plain = part.replace(/&(lt|gt|amp);/g, (_, entity: string) => entities[entity] || "");
+        const plain = decodeDocxEntities(part);
         const content = italic ? <em key={i}>{plain}</em> : plain;
         return bold ? <strong key={i}>{content}</strong> : content;
       })}
@@ -160,8 +167,8 @@ export function SegmentRow({
         {num}
         {b.status === "approved" && <Icon name="check" />}
         {suggestion && (
-          <span className="suggestion-mark" aria-label="Sugestão pendente">
-            ◆
+          <span className="suggestion-mark">
+            <Icon name="suggestion" />
           </span>
         )}
       </button>

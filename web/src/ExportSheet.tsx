@@ -57,15 +57,14 @@ export function ExportSheet({
             <p>
               {progress.approved} de {progress.total} segmentos aprovados
             </p>
-            {!!unapproved && (
+            {unapproved > 0 && !missing && (
               <button
                 className="text-action"
                 onClick={() => {
-                  openFilter(missing ? "missing" : "pending");
+                  openFilter("pending");
                 }}
               >
-                {missing ? missing + " por traduzir" : unapproved + " por aprovar"} · Abrir
-                segmentos
+                {unapproved} por aprovar · Abrir segmentos
               </button>
             )}
             {!!progress.suggestions && (
@@ -103,13 +102,26 @@ export function ExportSheet({
             Nome do ficheiro
             <output>{exportName(doc, project.target_lang, formatValue, !!unapproved)}</output>
           </label>
-          <button
-            className="button primary"
-            disabled={doc.status !== "ready" || !!missing || busy || running?.kind === "export"}
-            onClick={onExport}
-          >
-            {unapproved ? "Exportar rascunho" : "Exportar documento"}
-          </button>
+          {missing > 0 ? (
+            <div className="export-blocked">
+              <p>
+                {missing === 1
+                  ? "Falta traduzir 1 segmento para exportar."
+                  : "Faltam traduzir " + missing + " segmentos para exportar."}
+              </p>
+              <button className="text-action" onClick={() => openFilter("missing")}>
+                Ver segmentos por traduzir <Icon name="arrow" />
+              </button>
+            </div>
+          ) : (
+            <button
+              className="button primary"
+              disabled={doc.status !== "ready" || busy || running?.kind === "export"}
+              onClick={onExport}
+            >
+              {unapproved ? "Exportar rascunho" : "Exportar documento"}
+            </button>
+          )}
           {running?.kind === "export" && <p role="status">A preparar o ficheiro…</p>}
           {failed?.kind === "export" && <Notice error>{failed.error}</Notice>}
         </>
