@@ -614,6 +614,9 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	_ = json.Unmarshal([]byte(raw), &x.Blocks)
+	for i := range x.Blocks {
+		x.Blocks[i].QA = visibleQA(x.Blocks[i], x.Format)
+	}
 	if err = s.visibleBlockMemories(x.Blocks, projectID); err != nil {
 		dbError(w, err)
 		return
@@ -683,8 +686,8 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		writeError(w, 400, "Ação de edição inválida.")
 		return
 	}
-	var raw string
-	if err = s.db.QueryRow("SELECT blocks FROM live_documents WHERE id=?", id).Scan(&raw); err != nil {
+	var raw, format string
+	if err = s.db.QueryRow("SELECT blocks,format FROM live_documents WHERE id=?", id).Scan(&raw, &format); err != nil {
 		dbError(w, err)
 		return
 	}
@@ -709,7 +712,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	if input.Action == "edit" && input.Target == item.Target && item.Status == "edited" {
-		s.writeEditedBlock(w, *item, projectID)
+		s.writeEditedBlock(w, *item, projectID, format)
 		return
 	}
 	if (input.BaseTarget != nil && *input.BaseTarget != item.Target) || (input.BaseStatus != nil && *input.BaseStatus != item.Status) {
@@ -752,8 +755,8 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		item.Suggestion = nil
 		item.Status = "edited"
 	} else if input.Action == "dismiss_qa" {
-		items, ok := item.QA.([]any)
-		if !ok || input.QAIndex < 0 || input.QAIndex >= len(items) || strings.TrimSpace(input.Reason) == "" {
+		items, _ := visibleQA(*item, format).([]any)
+		if input.QAIndex < 0 || input.QAIndex >= len(items) || strings.TrimSpace(input.Reason) == "" {
 			writeError(w, 400, "warning and reason required")
 			return
 		}
@@ -777,7 +780,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		}
 	}
 	if inSet(input.Action, "edit", "approve", "accept_suggestion", "apply_suggestion") {
-		issues := makeQA(item.Source, item.Target, projectID, s)
+		issues := makeQA(item.Source, item.Target, format, projectID, s)
 		if meta, ok := item.Meta.(map[string]any); ok {
 			original, _ := meta["rich_source"].(string)
 			if strings.Contains(original, "<b>") && !strings.Contains(item.Target, "<b>") || strings.Contains(original, "<i>") && !strings.Contains(item.Target, "<i>") {
@@ -823,7 +826,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		dbError(w, err)
 		return
 	}
-	s.writeEditedBlock(w, *item, projectID)
+	s.writeEditedBlock(w, *item, projectID, format)
 }
 func normalizedHash(v string) string {
 	return tokenHash(strings.Join(strings.Fields(strings.ToLower(v)), " "))

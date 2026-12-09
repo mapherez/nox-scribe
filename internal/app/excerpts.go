@@ -14,6 +14,13 @@ import (
 var plainDOCX = strings.NewReplacer("<b>", "", "</b>", "", "<i>", "", "</i>", "")
 var docxEntities = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
 
+func plainTarget(target, format string) string {
+	if format == "docx" {
+		return docxEntities.Replace(plainDOCX.Replace(target))
+	}
+	return target
+}
+
 type excerptSegment struct{ source, target, format, sourceLang, targetLang, status string }
 
 func readExcerptSegment(tx *sql.Tx, documentID, blockID string) (v excerptSegment, err error) {
@@ -85,10 +92,7 @@ func (s *server) saveMemoryExcerpt(w http.ResponseWriter, r *http.Request, p pri
 		writeError(w, 409, "A tradução mudou. Fecha esta janela e escolhe o excerto na versão atual.")
 		return
 	}
-	plain := segment.target
-	if segment.format == "docx" {
-		plain = docxEntities.Replace(plainDOCX.Replace(plain))
-	}
+	plain := plainTarget(segment.target, segment.format)
 	if !strings.Contains(segment.source, source) || !strings.Contains(plain, target) {
 		writeError(w, 400, "Cada excerto tem de fazer parte do texto do respetivo segmento.")
 		return

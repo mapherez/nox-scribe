@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -57,8 +58,58 @@ func TestProjectRolesAndQADecisions(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO glossary_terms(id,glossary_id,source,target,alternatives,mode) VALUES('term','g','network','rede','[]','translate')"); err != nil {
 		t.Fatal(err)
 	}
-	issues := makeQA("network {name} 42", "net {nome} 43", project.ID, s)
+	issues := makeQA("network {name} 42", "net {nome} 43", "txt", project.ID, s)
 	if len(issues) != 3 {
 		t.Fatalf("expected 3 QA issues, got %v", issues)
+	}
+}
+
+func TestDOCXNumberWarningsUseVisibleText(t *testing.T) {
+	db, err := openDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &server{db: db}
+	_, err = db.Exec(`INSERT INTO projects(id,name,kind,source_lang,target_lang,created) VALUES('p','Livro','general','en','pt',1);
+	INSERT INTO documents(id,project_id,name,mode,format,status,source_file,created,blocks)
+	VALUES('d','p','Livro','review','docx','ready','',1,'[
+	 {"id":"a","source":"Rule 23, draft café2 {name}","target":"Regra 2<b>3</b>, rascunho café<i>3</i> {nome}","status":"edited",
+	  "qa":[{"type":"number","message":"old numeric warning"},{"type":"placeholder","message":"Verify placeholder"}]}]');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := principal{Subject: "owner", Owner: true}
+	call := func(method, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/", strings.NewReader(body))
+		r.SetPathValue("document", "d")
+		r.SetPathValue("block", "a")
+		w := httptest.NewRecorder()
+		if method == http.MethodGet {
+			s.getDocument(w, r, owner)
+		} else {
+			s.updateBlock(w, r, owner)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", method, w.Code, w.Body.String())
+		}
+		return w
+	}
+	body := call(http.MethodGet, "").Body.String()
+	if strings.Contains(body, "old numeric warning") || !strings.Contains(body, "Verify placeholder") {
+		t.Fatalf("unexpected warnings: %s", body)
+	}
+	body = call(http.MethodPatch, `{"action":"dismiss_qa","qa_index":0,"qa_message":"Verify placeholder","reason":"Intentional"}`).Body.String()
+	if !strings.Contains(body, `"dismissed":true`) || strings.Contains(body, "old numeric warning") {
+		t.Fatalf("unexpected dismissal: %s", body)
+	}
+	body = call(http.MethodPatch, `{"action":"edit","target":"Regra 2<b>4</b>, rascunho café<i>3</i> {name}"}`).Body.String()
+	if !strings.Contains(body, "number: original [23]; tradução [24].") {
+		t.Fatalf("real numeric change was missed: %s", body)
+	}
+	body = call(http.MethodPatch, `{"action":"approve","target":"Regra 2<b>3</b>, rascunho café<i>3</i> {name}"}`).Body.String()
+	if strings.Contains(body, `"type":"number"`) || !strings.Contains(body, `"status":"approved"`) {
+		t.Fatalf("unexpected approved block: %s", body)
 	}
 }

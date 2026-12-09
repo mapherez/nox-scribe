@@ -357,14 +357,29 @@ def memory_matches(
     return [dict(row) for row in rows]
 
 
-NUMBERS = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)")
+NUMBERS = re.compile(r"\d+(?:[.,]\d+)*")
 URLS = re.compile(r"https?://[^\s<>)]+")
 PLACEHOLDERS = re.compile(
     r"\{[A-Za-z_][A-Za-z_0-9]*\}|%[sd]|\$\{[A-Za-z_][A-Za-z_0-9]*\}"
 )
 
 
-def qa(source: str, target: str, terms: list[dict]) -> list[dict]:
+def number_tokens(text: str) -> list[str]:
+    tokens = []
+    for match in NUMBERS.finditer(text):
+        start, end = match.span()
+        before, after = text[max(0, start - 1) : start], text[end : end + 1]
+        if not any(char.isalnum() or char == "_" for char in (before, after)):
+            tokens.append(match[0])
+    return tokens
+
+
+def qa(
+    source: str, target: str, terms: list[dict], *, docx: bool = False
+) -> list[dict]:
+    if docx:
+        target = re.sub(r"</?[bi]>", "", target)
+        target = re.sub(r"&(lt|gt|amp);", lambda match: html.unescape(match[0]), target)
     warnings = []
     if source.strip() and not target.strip():
         warnings.append({"type": "empty", "message": "A tradução está vazia."})
@@ -375,12 +390,11 @@ def qa(source: str, target: str, terms: list[dict]) -> list[dict]:
                 "message": "A tradução introduziu uma divisão de parágrafo.",
             }
         )
-    for label, pattern in (
-        ("number", NUMBERS),
-        ("url", URLS),
-        ("placeholder", PLACEHOLDERS),
+    for label, left, right in (
+        ("number", number_tokens(source), number_tokens(target)),
+        ("url", URLS.findall(source), URLS.findall(target)),
+        ("placeholder", PLACEHOLDERS.findall(source), PLACEHOLDERS.findall(target)),
     ):
-        left, right = pattern.findall(source), pattern.findall(target)
         if sorted(left) != sorted(right):
             warnings.append(
                 {
@@ -1078,7 +1092,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 output = prefix + output.lstrip()
             if block.get("meta", {}).get("newline") and not output.endswith("\n"):
                 output += "\n"
-            issues = qa(source, output, terms)
+            issues = qa(source, output, terms, docx=document["format"] == "docx")
             if (
                 "<b>" in rich
                 and "<b>" not in output
@@ -1126,7 +1140,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 "status": "edited"
                 if status == "edited"
                 else ("suggested" if suggestion else "reviewed"),
-                "qa": qa(source, target, terms),
+                "qa": qa(source, target, terms, docx=document["format"] == "docx"),
             }
         # Re-read the block after inference while holding the write transaction.
         # Its text, history and progress must become visible together.

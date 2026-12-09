@@ -137,6 +137,9 @@ export function SegmentRow({
     ? terms.filter((t) => b.source.toLocaleLowerCase().includes(t.source.toLocaleLowerCase()))
     : [];
   const preview = selected && !!suggestion && !editingProposal;
+  const warnings = selected
+    ? b.qa?.map((q, i) => ({ q, i })).filter(({ q }) => q.type !== "number" || value === b.target)
+    : undefined;
   return (
     <section
       id={"segment-" + b.id}
@@ -288,14 +291,19 @@ export function SegmentRow({
             Ver correspondências na memória
           </button>
         )}
-        {selected && !!b.qa?.length && (
+        {!!warnings?.length && (
           <div className="quality">
-            {b.qa.map((q, i) => (
+            {warnings.map(({ q, i }) => (
               <div key={q.type + "-" + i}>
                 <div>
                   <Icon name="warning" />
                   <span>
-                    {q.message}
+                    {q.type === "number"
+                      ? q.message.replace(
+                          /^number: original /,
+                          "Verifica os números na tradução guardada. Original ",
+                        )
+                      : q.message}
                     {q.dismissed && " · Dispensado: " + q.reason}
                   </span>
                   {!q.dismissed && !reader && (

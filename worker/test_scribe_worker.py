@@ -919,6 +919,21 @@ class WorkerTests(unittest.TestCase):
             {issue["type"] for issue in issues}, {"glossary", "placeholder", "number"}
         )
 
+    def test_docx_number_check_uses_text_without_inline_markers(self):
+        source = "Rule 23, draft café2 {name}."
+        target = "Regra 2<b>3</b>, rascunho café<i>3</i> {name}."
+        self.assertEqual(worker.qa(source, target, [], docx=True), [])
+        changed = target.replace("<b>3", "<b>4")
+        self.assertEqual(
+            worker.qa(source, changed, [], docx=True),
+            [
+                {
+                    "type": "number",
+                    "message": "number: original ['23']; tradução ['24'].",
+                }
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

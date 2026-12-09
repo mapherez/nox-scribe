@@ -349,7 +349,8 @@ func (s *server) visibleBlockMemories(blocks []block, projectID string) error {
 	}
 	return nil
 }
-func (s *server) writeEditedBlock(w http.ResponseWriter, b block, projectID string) {
+func (s *server) writeEditedBlock(w http.ResponseWriter, b block, projectID, format string) {
+	b.QA = visibleQA(b, format)
 	one := []block{b}
 	if err := s.visibleBlockMemories(one, projectID); err != nil {
 		dbError(w, err)
