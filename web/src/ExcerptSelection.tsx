@@ -116,6 +116,7 @@ export function ExcerptSelection({
 }) {
   const [pick, setPick] = useState<Pick | null>(null);
   const button = useRef<HTMLButtonElement>(null);
+  const keyboardPick = useRef<Pick | null>(null);
   useEffect(() => {
     const editor = root.current;
     if (!editor) return;
@@ -151,9 +152,13 @@ export function ExcerptSelection({
         e.key === "Tab" &&
         !e.shiftKey &&
         button.current &&
-        (document.activeElement === document.body || editor.contains(document.activeElement)) &&
-        selectionIn(editor)
+        (document.activeElement === document.body || editor.contains(document.activeElement))
       ) {
+        const selected = selectionIn(editor);
+        if (!selected) return;
+        // The button may still show the previous selection until the next frame.
+        // Capture the current text before moving focus away from the editor.
+        keyboardPick.current = selected;
         e.preventDefault();
         button.current.focus({ preventScroll: true });
       }
@@ -223,8 +228,13 @@ export function ExcerptSelection({
         }
       }}
       onPointerDown={(e) => e.preventDefault()}
+      onBlur={() => {
+        keyboardPick.current = null;
+      }}
       onClick={() => {
-        choose(pick.block, { side: pick.side, text: pick.text });
+        const selected = keyboardPick.current ?? pick;
+        keyboardPick.current = null;
+        choose(selected.block, { side: selected.side, text: selected.text });
         setPick(null);
       }}
     >

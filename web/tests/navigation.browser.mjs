@@ -848,15 +848,24 @@ test("navigation remains usable across workspace, document and administration sc
         const bubble = page.getByRole("button", { name: "Adicionar à memória", exact: true });
         const translation = page.getByRole("textbox", { name: "Tradução do segmento 1" });
         await translation.focus();
-        await translation.press("Home");
+        await translation.evaluate((el) => el.setSelectionRange(0, 0));
         for (let i = 0; i < 4; i++) await translation.press("Shift+ArrowRight");
         await bubble.waitFor();
         await translation.press("Escape");
         await bubble.waitFor({ state: "hidden" });
         await translation.press("Shift+ArrowLeft");
-        await translation.press("Shift+ArrowRight");
         await bubble.waitFor();
-        await translation.press("Tab");
+        // Move the selection and send Tab before the floating action has repainted.
+        await translation.evaluate((el) => {
+          el.setSelectionRange(0, 4);
+          el.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Tab",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
         assert(await bubble.evaluate((el) => el === document.activeElement));
         await bubble.press("Enter");
         await dlg.getByText("Guia", { exact: true }).waitFor();
