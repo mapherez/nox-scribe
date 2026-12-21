@@ -41,7 +41,7 @@ func TestTrashLifecycle(t *testing.T) {
 	}
 	exec("INSERT INTO projects(id,name,kind,source_lang,target_lang,created) VALUES('p','Livro','general','en','pt',1),('p2','Outro','general','en','pt',1)")
 	exec("INSERT INTO documents(id,project_id,name,format,mode,source_file,status,created) VALUES('d','p','Livro.txt','txt','translation',?,'ready',1)", f)
-	exec("INSERT INTO exports VALUES('v','d','txt',?,1)", out)
+	exec("INSERT INTO exports(id,document_id,format,path,created) VALUES('v','d','txt',?,1)", out)
 	exec("INSERT INTO members VALUES('p','reader@test','r','reader'),('p','editor@test','e','editor')")
 	exec("INSERT INTO jobs(id,document_id,project_id,kind,status,created,updated) VALUES('j','d','p','translate','running',1,1)")
 	exec("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES('d','b','e','edit','','t',1)")

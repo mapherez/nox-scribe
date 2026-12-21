@@ -10,6 +10,7 @@ import {
   emptyProgress,
   formatName,
   language,
+  languagePattern,
   positionKey,
   profileKinds,
   readStored,
@@ -78,11 +79,11 @@ function ProjectForm({
         <div className="grid two">
           <label>
             Língua de origem
-            <input name="source_lang" defaultValue="en" required />
+            <input name="source_lang" pattern={languagePattern} defaultValue="en" required />
           </label>
           <label>
             Língua de destino
-            <input name="target_lang" defaultValue="pt-PT" required />
+            <input name="target_lang" pattern={languagePattern} defaultValue="pt-PT" required />
           </label>
         </div>
         <label>
@@ -876,5 +877,124 @@ function ImportDocument({
         </div>
       </form>
     </>
+  );
+}
+
+export function AlignmentPreview({
+  doc,
+  reader,
+  locked,
+  onConfirm,
+}: {
+  doc: Doc;
+  reader: boolean;
+  locked: boolean;
+  onConfirm: (pairs: number[], pending: boolean) => void;
+}) {
+  const targets = doc.blocks?.filter((b) => b.meta?.pair_index !== undefined) ?? [];
+  const originals =
+    doc.blocks?.filter(
+      (b) =>
+        b.meta?.unmatched === "source" || (b.meta?.pair_index !== undefined && !b.meta.unmatched),
+    ) ?? [];
+  const [pairs, setPairs] = useState(() => targets.map((b) => b.meta?.pair_index ?? -1));
+  const selected = new Set(pairs);
+  const complete =
+    originals.length === targets.length && !selected.has(-1) && selected.size === targets.length;
+  function assign(i: number, source: number) {
+    const next = pairs.slice();
+    const old = next.indexOf(source);
+    if (old >= 0 && source >= 0) next[old] = next[i];
+    next[i] = source;
+    setPairs(next);
+  }
+  return (
+    <section className="panel stack">
+      <h2>Comparar original e tradução</h2>
+      <p>
+        Confere cada par. Ao trocar os originais, a tradução mantém a ordem do ficheiro importado.
+      </p>
+      {doc.warnings?.map((warning, i) => (
+        <p key={i}>{warning}</p>
+      ))}
+      {targets.map((target, i) => {
+        const source = originals[pairs[i]];
+        const different =
+          source &&
+          (!!source.meta?.heading !== !!target.meta?.target_heading ||
+            source.source.match(/\d+/g)?.join() !== target.target.match(/\d+/g)?.join() ||
+            Math.max(source.source.length, target.target.length) >
+              2 * Math.min(source.source.length, target.target.length) ||
+            (doc.format === "docx" && source.meta?.source_path !== target.meta?.path));
+        return (
+          <article className="stack alignment-pair" key={target.id}>
+            <strong>
+              Par {i + 1}
+              {different ? " · Confere o título, a estrutura, os números ou a extensão" : ""}
+            </strong>
+            <div className="grid two">
+              <p lang={doc.source_lang}>{source?.source || "Sem original associado"}</p>
+              <p lang={doc.target_lang}>{target.target}</p>
+            </div>
+            {!reader && (
+              <div className="actions">
+                <label>
+                  Original para o par {i + 1}
+                  <input
+                    type="number"
+                    min={1}
+                    max={originals.length}
+                    value={source ? pairs[i] + 1 : ""}
+                    placeholder="Lacuna"
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      if (Number.isInteger(n) && n >= 0 && n <= originals.length) assign(i, n - 1);
+                    }}
+                  />
+                </label>
+                {i + 1 < targets.length && (
+                  <button
+                    className="text-action"
+                    disabled={locked || !originals[pairs[i + 1]]}
+                    onClick={() => assign(i, pairs[i + 1])}
+                  >
+                    Trocar com o par seguinte
+                  </button>
+                )}
+                <button
+                  className="text-action"
+                  disabled={locked || !source}
+                  onClick={() => assign(i, -1)}
+                >
+                  Assinalar lacuna
+                </button>
+              </div>
+            )}
+          </article>
+        );
+      })}
+      {originals.map(
+        (b, i) =>
+          !selected.has(i) && (
+            <p key={b.id}>
+              Original {i + 1} sem par · {b.source}
+            </p>
+          ),
+      )}
+      {!reader && (
+        <div className="actions">
+          <button className="button" disabled={locked} onClick={() => onConfirm(pairs, true)}>
+            Guardar para continuar
+          </button>
+          <button
+            className="button primary"
+            disabled={!complete || locked}
+            onClick={() => onConfirm(pairs, false)}
+          >
+            Confirmar pares e limitações
+          </button>
+        </div>
+      )}
+    </section>
   );
 }

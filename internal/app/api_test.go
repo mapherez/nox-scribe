@@ -97,12 +97,16 @@ func TestDOCXNumberWarningsUseVisibleText(t *testing.T) {
 		return w
 	}
 	body := call(http.MethodGet, "").Body.String()
-	if strings.Contains(body, "old numeric warning") || !strings.Contains(body, "Verify placeholder") {
+	if strings.Contains(body, "old numeric warning") || !strings.Contains(body, `"type":"placeholder"`) {
 		t.Fatalf("unexpected warnings: %s", body)
 	}
-	body = call(http.MethodPatch, `{"action":"dismiss_qa","qa_index":0,"qa_message":"Verify placeholder","reason":"Intentional"}`).Body.String()
-	if !strings.Contains(body, `"dismissed":true`) || strings.Contains(body, "old numeric warning") {
-		t.Fatalf("unexpected dismissal: %s", body)
+	dismiss := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(`{"action":"dismiss_qa","qa_index":0,"qa_message":"Verify placeholder","reason":"Intentional"}`))
+	dismiss.SetPathValue("document", "d")
+	dismiss.SetPathValue("block", "a")
+	result := httptest.NewRecorder()
+	s.updateBlock(result, dismiss, owner)
+	if result.Code != 409 {
+		t.Fatalf("protected placeholder dismissed: %s", result.Body.String())
 	}
 	body = call(http.MethodPatch, `{"action":"edit","target":"Regra 2<b>4</b>, rascunho café<i>3</i> {name}"}`).Body.String()
 	if !strings.Contains(body, "number: original [23]; tradução [24].") {

@@ -85,7 +85,7 @@ func (s *server) addTerm(w http.ResponseWriter, r *http.Request, p principal) {
 		Alternatives []string `json:"alternatives"`
 		Mode         string   `json:"mode"`
 	}
-	if decode(r, &v) != nil || strings.TrimSpace(v.Source) == "" || !inSet(v.Mode, "translate", "preserve") || v.Mode == "translate" && strings.TrimSpace(v.Target) == "" {
+	if decode(r, &v) != nil || strings.TrimSpace(v.Source) == "" || !inSet(v.Mode, "translate", "preserve", "mandatory", "forbidden") || v.Mode != "preserve" && strings.TrimSpace(v.Target) == "" {
 		writeError(w, 400, "invalid glossary term")
 		return
 	}
@@ -271,7 +271,7 @@ func (s *server) changePromotion(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, 403, "shared memory required")
 		return
 	}
-	const source = ` FROM live_entries src JOIN live_documents d ON d.id=src.origin_document AND src.memory_id='project-'||d.project_id WHERE src.id=?`
+	const source = ` FROM live_entries src JOIN live_documents d ON d.id=src.origin_document AND src.memory_id='project-'||d.project_id WHERE d.pair_reason='' AND src.source_lang=d.source_lang AND src.target_lang=d.target_lang AND src.id=?`
 	var project string
 	err := s.db.QueryRow("SELECT d.project_id"+source, entry).Scan(&project)
 	if errors.Is(err, sql.ErrNoRows) {

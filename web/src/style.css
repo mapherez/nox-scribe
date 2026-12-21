@@ -2233,3 +2233,12 @@ kbd {
     height: 16px;
   }
 }
+
+.alignment-pair {
+  border-block-start: 1px solid var(--line);
+  padding-block: 1rem;
+  overflow-wrap: anywhere;
+}
+.alignment-pair input {
+  max-width: 7rem;
+}

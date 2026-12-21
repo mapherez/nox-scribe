@@ -225,12 +225,22 @@ export function SegmentRow({
                 .join(" · ")}
             </small>
             {typeof suggestion.explanation === "string" && <p>{suggestion.explanation}</p>}
+            {suggestion.qa?.map((q, i) => (
+              <p key={i}>Na proposta · {q.message}</p>
+            ))}
             {!reader && (
               <>
                 <div className="actions">
                   <button
                     className="button primary"
-                    disabled={locked || value !== (suggestion.base_target ?? b.target)}
+                    disabled={
+                      locked ||
+                      suggestion.qa?.some((q) =>
+                        ["empty", "structure", "placeholder", "anchor"].includes(q.type),
+                      ) ||
+                      (suggestion.base_version != null && suggestion.base_version !== b.version) ||
+                      value !== (suggestion.base_target ?? b.target)
+                    }
                     onClick={() =>
                       void decide(b, "apply_suggestion", {
                         proposal: suggestion.proposed,
@@ -257,7 +267,8 @@ export function SegmentRow({
                     {editingProposal ? "Comparar" : "Editar"}
                   </button>
                 </div>
-                {value !== (suggestion.base_target ?? b.target) && (
+                {((suggestion.base_version != null && suggestion.base_version !== b.version) ||
+                  value !== (suggestion.base_target ?? b.target)) && (
                   <p>O texto mudou desde esta proposta. Podes comparar e editar a tua versão.</p>
                 )}
               </>
@@ -313,17 +324,19 @@ export function SegmentRow({
                       : q.message}
                     {q.dismissed && " · Dispensado: " + q.reason}
                   </span>
-                  {!q.dismissed && !reader && (
-                    <button
-                      className="text-action"
-                      onClick={() => {
-                        setDismiss(i);
-                        setReason("");
-                      }}
-                    >
-                      Dispensar
-                    </button>
-                  )}
+                  {!q.dismissed &&
+                    !reader &&
+                    !["empty", "structure", "placeholder", "anchor"].includes(q.type) && (
+                      <button
+                        className="text-action"
+                        onClick={() => {
+                          setDismiss(i);
+                          setReason("");
+                        }}
+                      >
+                        Dispensar
+                      </button>
+                    )}
                 </div>
                 {!q.dismissed && dismiss === i && (
                   <form
@@ -332,6 +345,7 @@ export function SegmentRow({
                       e.preventDefault();
                       if (reason.trim())
                         void decide(b, "dismiss_qa", {
+                          qa_id: q.id,
                           qa_message: q.message,
                           reason,
                         });

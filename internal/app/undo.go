@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -148,10 +149,10 @@ func (s *server) undoTask(w http.ResponseWriter, r *http.Request, p principal) {
 		}
 	}
 	var raw, kind string
-	var version, progress, started int64
-	err = tx.QueryRow(`SELECT d.blocks,j.kind,coalesce(json_extract(j.options,'$.undo_version'),0),j.progress,coalesce(a.started,j.created)
+	var version, progress, started, revision int64
+	err = tx.QueryRow(`SELECT d.blocks,d.revision,j.kind,coalesce(json_extract(j.options,'$.undo_version'),0),j.progress,coalesce(a.started,j.created)
  FROM live_documents d JOIN jobs j ON j.document_id=d.id LEFT JOIN job_activity a ON a.job_id=j.id
- WHERE d.id=? AND j.id=? AND j.kind IN ('translate','review') AND j.status IN ('done','failed','cancelled')`, doc, job).Scan(&raw, &kind, &version, &progress, &started)
+ WHERE d.id=? AND j.id=? AND j.kind IN ('translate','review') AND j.status IN ('done','failed','cancelled')`, doc, job).Scan(&raw, &revision, &kind, &version, &progress, &started)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, 404, "Tarefa indisponível.")
 		return
@@ -216,7 +217,7 @@ func (s *server) undoTask(w http.ResponseWriter, r *http.Request, p principal) {
 		}
 	}
 	view.Available = len(ids)
-	view.Token = tokenHash(job + "|" + strings.Join(ids, "|"))
+	view.Token = tokenHash(job + "|" + strconv.FormatInt(revision, 10) + "|" + strings.Join(ids, "|"))
 	w.Header().Set("Cache-Control", "no-store")
 	if !apply {
 		writeJSON(w, 200, view)
@@ -236,6 +237,11 @@ func (s *server) undoTask(w http.ResponseWriter, r *http.Request, p principal) {
 			continue
 		}
 		e := effects[id]
+		if e.before.Target != e.after.Target {
+			version, _ := b["version"].(float64)
+			b["version"] = version + 1
+		}
+		delete(b, "reviewed_version")
 		e.before.apply(b)
 		if e.legacy {
 			before, _ := json.Marshal(e.before)

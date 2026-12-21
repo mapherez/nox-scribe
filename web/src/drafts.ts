@@ -1,7 +1,7 @@
 import { request } from "./api";
 import { readStored, storeValue, type Block } from "./workspace";
 
-type Draft = { value: string; base: string; status: string; error?: string };
+type Draft = { version?: number; value: string; base: string; status: string; error?: string };
 type Write = (id: string, data: Record<string, unknown>) => Promise<Block>;
 
 // One queue per document orders autosaves and preserves keystrokes arriving during a save.
@@ -52,7 +52,12 @@ export class Drafts {
     return this.entries[id];
   }
   edit(block: Block, value: string) {
-    const d = this.entries[block.id] || { base: block.target, status: block.status, value };
+    const d = this.entries[block.id] || {
+      base: block.target,
+      version: block.version,
+      status: block.status,
+      value,
+    };
     if (value === d.base && this.savingId !== block.id) delete this.entries[block.id];
     else this.entries[block.id] = { ...d, value };
     this.changed();
@@ -84,13 +89,19 @@ export class Drafts {
               action: "edit",
               target: sent.value,
               base_target: sent.base,
+              base_version: sent.version,
               base_status: sent.status,
             });
             this.update(block);
             const current = this.entries[id];
             if (current?.value === block.target) delete this.entries[id];
             else if (current)
-              this.entries[id] = { ...current, base: block.target, status: block.status };
+              this.entries[id] = {
+                ...current,
+                base: block.target,
+                version: block.version,
+                status: block.status,
+              };
           } catch (err) {
             if (this.entries[id]) this.entries[id].error = (err as Error).message;
             ok = false;
@@ -111,7 +122,13 @@ export class Drafts {
   retry(block: Block) {
     const d = this.entries[block.id];
     if (d) {
-      this.entries[block.id] = { ...d, base: block.target, status: block.status, error: undefined };
+      this.entries[block.id] = {
+        ...d,
+        base: block.target,
+        version: block.version,
+        status: block.status,
+        error: undefined,
+      };
       this.changed();
     }
     return this.flush();

@@ -82,7 +82,7 @@ func (s *server) changeTrash(w http.ResponseWriter, r *http.Request, p principal
 	}
 	if i.Kind == "export" {
 		var path, title, lang, format string
-		err = tx.QueryRow(`SELECT e.path,d.name,p.target_lang,e.format FROM exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.id=?`, i.ID).Scan(&path, &title, &lang, &format)
+		err = tx.QueryRow(`SELECT e.path,d.name,coalesce(nullif(e.target_lang,''),d.target_lang),e.format FROM exports e JOIN documents d ON d.id=e.document_id JOIN projects p ON p.id=d.project_id WHERE e.id=?`, i.ID).Scan(&path, &title, &lang, &format)
 		if err != nil {
 			dbError(w, err)
 			return
@@ -304,7 +304,7 @@ func (s *server) RunFileCleanup(ctx context.Context) {
 
 // Older documents carry cached copies of suggested memory entries. Show only
 // matches that still belong to an available collection attached to this project.
-func (s *server) visibleBlockMemories(blocks []block, projectID string) error {
+func (s *server) visibleBlockMemories(blocks []block, documentID string) error {
 	ids := map[string]bool{}
 	for _, b := range blocks {
 		matches, _ := b.Memory.([]any)
@@ -319,7 +319,7 @@ func (s *server) visibleBlockMemories(blocks []block, projectID string) error {
 		return nil
 	}
 	wanted, _ := json.Marshal(ids)
-	rows, err := s.db.Query(`SELECT e.id FROM json_each(?) j JOIN live_entries e ON e.id=j.key JOIN project_memories a ON a.memory_id=e.memory_id WHERE a.project_id=?`, string(wanted), projectID)
+	rows, err := s.db.Query(`SELECT e.id FROM json_each(?) j JOIN live_entries e ON e.id=j.key JOIN project_memories a ON a.memory_id=e.memory_id JOIN live_documents d ON d.project_id=a.project_id WHERE d.id=? AND d.pair_reason='' AND e.source_lang=d.source_lang AND e.target_lang=d.target_lang`, string(wanted), documentID)
 	if err != nil {
 		return err
 	}
@@ -351,10 +351,9 @@ func (s *server) visibleBlockMemories(blocks []block, projectID string) error {
 	}
 	return nil
 }
-func (s *server) writeEditedBlock(w http.ResponseWriter, b block, projectID, format string) {
-	b.QA = visibleQA(b, format)
+func (s *server) writeEditedBlock(w http.ResponseWriter, b block, documentID string) {
 	one := []block{b}
-	if err := s.visibleBlockMemories(one, projectID); err != nil {
+	if err := s.visibleBlockMemories(one, documentID); err != nil {
 		dbError(w, err)
 		return
 	}

@@ -24,9 +24,9 @@ func plainTarget(target, format string) string {
 type excerptSegment struct{ source, target, format, sourceLang, targetLang, status string }
 
 func readExcerptSegment(tx *sql.Tx, documentID, blockID string) (v excerptSegment, err error) {
-	err = tx.QueryRow(`SELECT b.value->>'source',coalesce(b.value->>'target',''),d.format,p.source_lang,p.target_lang,b.value->>'status'
+	err = tx.QueryRow(`SELECT b.value->>'source',coalesce(b.value->>'target',''),d.format,d.source_lang,d.target_lang,b.value->>'status'
  FROM live_documents d JOIN live_projects p ON p.id=d.project_id JOIN json_each(d.blocks) b
- WHERE d.id=? AND b.value->>'id'=? AND coalesce(json_extract(b.value,'$.meta.kind'),'') NOT IN ('code','separator')`, documentID, blockID).Scan(&v.source, &v.target, &v.format, &v.sourceLang, &v.targetLang, &v.status)
+ WHERE d.id=? AND d.pair_reason='' AND b.value->>'id'=? AND coalesce(json_extract(b.value,'$.meta.kind'),'') NOT IN ('code','separator')`, documentID, blockID).Scan(&v.source, &v.target, &v.format, &v.sourceLang, &v.targetLang, &v.status)
 	if err == nil && (v.status == "protected" || strings.TrimSpace(v.source) == "") {
 		err = sql.ErrNoRows
 	}

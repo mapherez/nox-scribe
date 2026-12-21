@@ -2,7 +2,7 @@ import { ProjectMemoryEntries } from "./ProjectMemoryEntries";
 import { DeleteItem } from "./Trash";
 import { useEffect, useState } from "react";
 import { request } from "./api";
-import type { Project, User, Named } from "./workspace";
+import { languagePattern, type Project, type User, type Named } from "./workspace";
 export function ProjectSettings({
   project,
   user,
@@ -65,12 +65,23 @@ export function ProjectSettings({
       live = false;
     };
   }, [section, project.id, user.Owner, revision]);
+  const newPair =
+    project.has_documents &&
+    (project.source_lang !== form.source_lang || project.target_lang !== form.target_lang);
   const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await request(`/api/projects/${project.id}`, "PATCH", form);
+      if (newPair) {
+        await request("/api/projects", "POST", {
+          ...form,
+          name: form.name + " · " + form.source_lang + " → " + form.target_lang,
+        });
+        setForm(project);
+      } else await request(`/api/projects/${project.id}`, "PATCH", form);
       await refreshProjects();
-      setNotice("Perfil guardado.");
+      setNotice(
+        newPair ? "Novo projeto criado. Podes abri-lo na lista de projetos." : "Perfil guardado.",
+      );
     } catch (err) {
       setError((err as Error).message);
     }
@@ -162,6 +173,9 @@ export function ProjectSettings({
                   Origem
                   <input
                     disabled={!user.Owner}
+                    pattern={languagePattern}
+                    required
+                    title="Por exemplo, en ou pt-PT"
                     value={form.source_lang}
                     onChange={(e) => setForm({ ...form, source_lang: e.target.value })}
                   />
@@ -170,6 +184,9 @@ export function ProjectSettings({
                   Destino
                   <input
                     disabled={!user.Owner}
+                    pattern={languagePattern}
+                    required
+                    title="Por exemplo, en ou pt-PT"
                     value={form.target_lang}
                     onChange={(e) => setForm({ ...form, target_lang: e.target.value })}
                   />
@@ -214,7 +231,17 @@ export function ProjectSettings({
                   ))}
                 </datalist>
               </label>
-              {user.Owner && <button className="button">Guardar perfil</button>}
+              {newPair && (
+                <p>
+                  Este projeto já tem documentos. O novo projeto recebe o perfil e as línguas
+                  escolhidas, sem documentos, colaboradores ou recursos partilhados.
+                </p>
+              )}
+              {user.Owner && (
+                <button className="button">
+                  {newPair ? "Criar projeto para estas línguas" : "Guardar perfil"}
+                </button>
+              )}
             </form>
           </section>
         </div>

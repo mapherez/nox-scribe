@@ -18,15 +18,27 @@ func openDB(dataDir string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;"); err == nil {
+		err = migrate(db)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// Version zero is also used to build isolated upgrade fixtures.
+func bootstrap(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}) error {
 	for _, statement := range []string{
-		"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON",
 		`CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS login_tx (id TEXT PRIMARY KEY, value TEXT NOT NULL, created INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, credentials TEXT NOT NULL, created INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, context TEXT NOT NULL DEFAULT '', tone TEXT NOT NULL DEFAULT '', audience TEXT NOT NULL DEFAULT '', source_lang TEXT NOT NULL, target_lang TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS members (project_id TEXT NOT NULL, email TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '', role TEXT NOT NULL CHECK(role IN ('editor','reader')), PRIMARY KEY(project_id,email), FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE)`,
 		`CREATE TABLE IF NOT EXISTS collaborators (email TEXT PRIMARY KEY, subject TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', last_access INTEGER NOT NULL DEFAULT 0)`,
-		`INSERT INTO collaborators(email,subject) SELECT email,MAX(subject) FROM members GROUP BY email ON CONFLICT(email) DO NOTHING`,
 		`CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, mode TEXT NOT NULL, source_file TEXT NOT NULL, target_file TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', warnings TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'importing', created INTEGER NOT NULL, FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE)`,
 		`CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, document_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', progress INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '{}', created INTEGER NOT NULL, updated INTEGER NOT NULL, FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE, FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE)`,
 		`CREATE INDEX IF NOT EXISTS jobs_by_document ON jobs(document_id,created DESC)`,
@@ -47,9 +59,8 @@ func openDB(dataDir string) (*sql.DB, error) {
 		trashSchema,
 	} {
 		if _, err := db.Exec(statement); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("database setup: %w", err)
+			return fmt.Errorf("database setup: %w", err)
 		}
 	}
-	return db, nil
+	return nil
 }

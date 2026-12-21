@@ -241,6 +241,78 @@ test("navigation remains usable across workspace, document and administration sc
     ],
   });
   t.after(() => browser.close());
+  await t.test("external review waits for a verified one-to-one pairing", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      const doc = {
+        ...review,
+        status: "needs_confirmation",
+        revision: 9,
+        blocks: [
+          { id: "a", source: "One.", target: "Dois.", status: "pending", meta: { pair_index: 0 } },
+          { id: "b", source: "Two.", target: "Um.", status: "pending", meta: { pair_index: 1 } },
+        ],
+      };
+      await page.route("**/api/documents/report", (route) => route.fulfill({ json: doc }));
+      let decision;
+      await page.route("**/api/documents/report/confirm", (route) => {
+        decision = route.request().postDataJSON();
+        doc.status = "ready";
+        return route.fulfill({ status: 204 });
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(origin + "/?project=atlas&document=report&page=reviews");
+      await page.getByRole("button", { name: "Trocar com o par seguinte" }).click();
+      const confirmation = page.getByRole("button", { name: "Confirmar pares e limitações" });
+      await confirmation.click();
+      await confirmation.waitFor({ state: "hidden" });
+      assert.deepEqual(decision.pairs, [1, 0]);
+      assert.equal(decision.revision, 9);
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+  await t.test(
+    "export requires a deliberate choice of delivery type and document revision",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const doc = {
+          ...original,
+          revision: 7,
+          blocks: [{ ...original.blocks[0], status: "approved" }],
+        };
+        const choices = [];
+        await page.route("**/api/documents/manual", (route) => route.fulfill({ json: doc }));
+        await page.route("**/api/documents/manual/jobs", (route) => {
+          if (route.request().method() === "POST") {
+            const body = route.request().postDataJSON();
+            choices.push([body.delivery, body.revision]);
+            return route.fulfill({ status: 201, json: { id: "export" } });
+          }
+          return route.fulfill({ json: [] });
+        });
+        await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+        await page.getByRole("button", { name: "Exportar", exact: true }).click();
+        await page.getByRole("button", { name: "Exportar rascunho" }).click();
+        await Promise.all([
+          page.waitForResponse(
+            (response) =>
+              response.url().endsWith("/jobs") && response.request().method() === "POST",
+          ),
+          page.getByRole("button", { name: "Exportar versão final" }).click(),
+        ]);
+        assert.deepEqual(choices, [
+          ["draft", 7],
+          ["final", 7],
+        ]);
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
   await t.test(
     "desktop rail and left drawer link directly to the same workspace screens",
     async () => {

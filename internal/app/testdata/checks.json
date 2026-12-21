@@ -1,0 +1,18 @@
+[
+  ["−5 °C", "5 °C", "number"],
+  ["10 kg", "10 g", "number"],
+  ["10kg", "90kg", "number"],
+  ["A 40 B 20", "A 20 B 40", "number"],
+  ["Open {0}", "Abrir 0", "placeholder"],
+  ["{name} / {name}", "{name}", "placeholder"],
+  ["€12.50", "12,50 €", ""],
+  ["Start", "Iniciar", "", "art", "arte", "mandatory"],
+  ["network", "parede", "glossary", "network", "rede", "mandatory"],
+  ["file", "ficheiro", "", "file", "ficheiro", "mandatory"],
+  ["+12%", "12", "number"],
+  ["-3%", "−3 %", ""],
+  ["Open https://example.test/1", "Abrir https://example.test/2", "url"],
+  ["AB42", "AB43", "identifier"],
+  ["file", "arquivo", "glossary", "file", "arquivo", "forbidden"],
+  ["network", "malha", "", "network", "rede", "mandatory", "malha"]
+]

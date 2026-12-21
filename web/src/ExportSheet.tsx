@@ -26,6 +26,7 @@ export function ExportSheet({
   openFilter,
   onDeleted,
   onExport,
+  openBlock,
 }: {
   doc: Doc;
   project: Project;
@@ -40,9 +41,14 @@ export function ExportSheet({
   setFormat: (value: string) => void;
   openFilter: (filter: "missing" | "pending" | "suggestions" | "warnings") => void;
   onDeleted?: () => void;
-  onExport: () => void;
+  onExport: (delivery: "draft" | "final") => void;
+  openBlock?: (id: string) => void;
 }) {
   const [removed, setRemoved] = useState("");
+  const first = doc.blockers?.[0];
+  const locked = doc.status !== "ready" || busy || running?.kind === "export";
+  const draftBlocked = doc.blockers?.some((b) => ["empty", "structure", "anchor"].includes(b.code));
+  const lang = doc.target_lang || project.target_lang;
   const missing = progress.total - progress.translated,
     unapproved = progress.total - progress.approved;
   return (
@@ -98,10 +104,25 @@ export function ExportSheet({
               ))}
             </select>
           </label>
+          {doc.warnings?.map((warning, i) => (
+            <p key={i}>{warning}</p>
+          ))}
+          {doc.format !== formatValue && (
+            <p>
+              A conversão pode perder estilos, ligações, notas e outros elementos do formato
+              original. Confere a cópia antes da entrega.
+            </p>
+          )}
           <label>
-            Nome do ficheiro
-            <output>{exportName(doc, project.target_lang, formatValue, !!unapproved)}</output>
+            Nome do rascunho
+            <output>{exportName(doc, lang, formatValue, true)}</output>
           </label>
+          {doc.pair_reason && <p>Confirma as línguas antes da entrega final.</p>}
+          {first && (
+            <button className="text-action" onClick={() => openBlock?.(first.block_id)}>
+              Abrir primeiro impedimento · {first.message}
+            </button>
+          )}
           {missing > 0 ? (
             <div className="export-blocked">
               <p>
@@ -114,13 +135,25 @@ export function ExportSheet({
               </button>
             </div>
           ) : (
-            <button
-              className="button primary"
-              disabled={doc.status !== "ready" || busy || running?.kind === "export"}
-              onClick={onExport}
-            >
-              {unapproved ? "Exportar rascunho" : "Exportar documento"}
-            </button>
+            <>
+              <button
+                className="button"
+                disabled={locked || draftBlocked}
+                onClick={() => onExport("draft")}
+              >
+                Exportar rascunho
+              </button>
+              <label>
+                Nome da versão final<output>{exportName(doc, lang, formatValue, false)}</output>
+              </label>
+              <button
+                className="button primary"
+                disabled={locked || !!unapproved || !!first || !!doc.pair_reason}
+                onClick={() => onExport("final")}
+              >
+                Exportar versão final
+              </button>
+            </>
           )}
           {running?.kind === "export" && <p role="status">A preparar o ficheiro…</p>}
           {failed?.kind === "export" && <Notice error>{failed.error}</Notice>}
@@ -130,13 +163,37 @@ export function ExportSheet({
       {removed && <p role="status">{removed} foi movido para o Lixo.</p>}
       {versions.map((v) => (
         <div className="trash-row" key={v.id}>
-          <a className="download" href={"/api/exports/" + v.id}>
-            <Icon name="download" />
-            <span>
-              {v.filename}
-              <small>{timeLabel(v.created)}</small>
-            </span>
-          </a>
+          <div>
+            <a className="download" href={"/api/exports/" + v.id}>
+              <Icon name="download" />
+              <span>
+                {v.filename}
+                <small>{timeLabel(v.created)}</small>
+              </span>
+            </a>
+            {v.summary ? (
+              <details>
+                <summary>
+                  {v.summary.delivery === "final" ? "Versão final" : "Rascunho"} ·{" "}
+                  {v.summary.source_lang} → {v.summary.target_lang} · revisão {v.summary.revision}
+                </summary>
+                <p>
+                  {v.summary.approved} de {v.summary.total} aprovados · {v.summary.reviewed}{" "}
+                  revistos pela IA · {v.summary.pending} avisos pendentes
+                </p>
+                {v.summary.exceptions.map((q, i) => (
+                  <p key={i}>
+                    {q.block_id} · {q.actor} · {q.reason}
+                  </p>
+                ))}
+                {v.summary.exclusions.map((w, i) => (
+                  <p key={i}>{w}</p>
+                ))}
+              </details>
+            ) : (
+              <small>Exportação antiga · línguas e verificações por confirmar</small>
+            )}
+          </div>
           {!reader && (
             <DeleteItem
               kind="export"

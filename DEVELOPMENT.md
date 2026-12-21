@@ -69,3 +69,18 @@ in `format-policy.json` next to the formatter; new migration files are formatted
 Generated source must be formatted by its generator. Formatting options are shared
 between Vite+ and the hooks through `format-options.json`. For standalone frontend
 builds this JSON lives inside frontend/web and format-policy.json selects its path.
+
+## Regressões de tradução e entrega
+
+Execute a partir da raiz com dados sintéticos. Os testes Go exercitam a migração de uma base anterior, a recuperação de tarefas, a anulação e o percurso API → SQLite → Python `--once` → descarga. O simulador de inferência usa apenas a máquina local. A bateria Python lê as duas amostras de `Docs/amostras`. O contrato de expressões em `internal/app/quality.json` é incorporado no binário Go e copiado para junto do worker na imagem.
+
+```sh
+go test -count=1 ./cmd/... ./internal/...
+PYTHONPATH=worker python3 -B -m unittest discover -s worker -p 'test_*.py'
+python3 -B worker/benchmark.py
+SCRIBE_BENCH=1 go test -count=1 -v -run TestDocumentReadCost ./internal/app
+```
+
+O primeiro ensaio de desempenho mede a mediana de três traduções simuladas por tamanho e o volume acumulado de JSON da lista de blocos. O segundo mede 31 listagens e verifica a resposta HTTP 304. A gravação ainda reescreve a lista por segmento e a listagem ainda calcula contadores a partir dos textos.
+
+A versão do esquema é guardada em `PRAGMA user_version`. Altere a migração Go, a verificação no worker e a base sintética Python em conjunto. Para experimentar recuperação use uma cópia sintética num diretório temporário. Nunca aponte os testes para a instalação em utilização.

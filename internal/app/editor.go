@@ -37,10 +37,13 @@ func blockProgress(blocks []block) editorialProgress {
 			continue
 		}
 		p.Total++
-		if strings.TrimSpace(b.Target) != "" {
+		meta, _ := b.Meta.(map[string]any)
+		format, _ := meta["kind"].(string)
+		present := strings.TrimSpace(plainTarget(b.Target, format)) != ""
+		if present {
 			p.Translated++
 		}
-		if b.Status == "approved" && strings.TrimSpace(b.Target) != "" {
+		if b.Status == "approved" && present {
 			p.Approved++
 		}
 		if s, ok := b.Suggestion.(map[string]any); ok && b.Status != "approved" && b.Status != "rejected" {

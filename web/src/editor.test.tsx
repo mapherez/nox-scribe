@@ -258,6 +258,13 @@ it("renders an editable translation and a word-level proposal at the normal segm
   const review = renderToStaticMarkup(<SegmentRow {...props} b={b} />);
   expect(review).toContain("<del>deve</del><ins>pode</ins>");
   expect(review).toContain("Aplicar alteração");
+  const damaged = {
+    ...b,
+    suggestion: { ...b.suggestion, qa: [{ type: "placeholder", message: "Falta uma variável." }] },
+  };
+  const unsafe = renderToStaticMarkup(<SegmentRow {...props} b={damaged} />);
+  expect(unsafe).toContain("Falta uma variável.");
+  expect(unsafe).toMatch(/disabled=""[^>]*>Aplicar alteração/);
   const readonly = renderToStaticMarkup(<SegmentRow {...props} b={b} reader />);
   expect(readonly).not.toContain("Aplicar alteração");
   expect(readonly).not.toContain("<textarea");
@@ -284,8 +291,21 @@ it("offers both import workflows and labels an incomplete approval as a draft on
   const preflight = renderToStaticMarkup(<ExportSheet {...props} reader={false} />);
   expect(preflight).toContain("Exportar rascunho");
   expect(preflight).toContain("12 por aprovar");
+  const ready = renderToStaticMarkup(
+    <ExportSheet
+      {...props}
+      reader={false}
+      progress={{ ...props.progress, approved: 50, suggestions: 0 }}
+    />,
+  );
+  expect(ready).toContain("Exportar versão final");
+  expect(ready).toContain("Exportar rascunho");
   expect(preflight).toContain("pt-PT_rascunho.docx");
   const reader = renderToStaticMarkup(<ExportSheet {...props} reader />);
   expect(reader).not.toContain("Exportar rascunho");
   expect(reader).toContain("/api/exports/v");
+});
+
+it("ignores empty DOCX formatting when counting translations", () => {
+  expect(counts([{ ...base, target: "<b></b>", meta: { kind: "docx" } }]).translated).toBe(0);
 });

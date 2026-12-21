@@ -5,7 +5,9 @@ export type User = {
   Owner: boolean;
   RenewLogin: boolean;
 };
+export const languagePattern = "[a-zA-Z]{2,3}(-[a-zA-Z]{4})?(-([a-zA-Z]{2}|[0-9]{3}))?";
 export type Project = {
+  has_documents?: boolean;
   id: string;
   name: string;
   kind: string;
@@ -26,8 +28,10 @@ export type Term = {
   name?: string;
   alternatives?: string[];
 };
-type QA = { type: string; message: string; dismissed?: boolean; reason?: string };
+type QA = { id?: string; type: string; message: string; dismissed?: boolean; reason?: string };
 export type Block = {
+  version?: number;
+  reviewed_version?: number;
   id: string;
   source: string;
   target: string;
@@ -37,16 +41,34 @@ export type Block = {
     severity: string;
     explanation: string;
     proposed: string;
+    qa?: QA[];
     base_target?: string;
+    base_version?: number;
   } | null;
   qa?: QA[];
   memory?: { id: string; target: string; name: string; origin_document: string }[];
-  meta?: { kind?: string; heading?: boolean; prefix?: string; rich_source?: string };
+  meta?: {
+    pair_index?: number;
+    unmatched?: "source" | "target";
+    path?: string;
+    source_path?: string;
+    target_heading?: boolean;
+    kind?: string;
+    heading?: boolean;
+    prefix?: string;
+    rich_source?: string;
+  };
 };
 export type Progress = { total: number; translated: number; approved: number; suggestions: number };
 export type DocumentSection = { id: string; title: string; index: number; end: number };
 export type Thinking = "default" | "on" | "off";
 export type Doc = {
+  revision?: number;
+  source_lang?: string;
+  target_lang?: string;
+  pair_reason?: string;
+  divergences?: string[][];
+  blockers?: { code: string; block_id: string; message: string; action: string }[];
   id: string;
   project_id: string;
   name: string;
@@ -77,8 +99,26 @@ export type Job = {
   scope_first_id?: string;
   resume_available?: boolean;
 };
-export type Version = { id: string; format: string; created: number; filename: string };
+export type Version = {
+  summary?: {
+    source_lang: string;
+    target_lang: string;
+    revision: number;
+    delivery: string;
+    total: number;
+    approved: number;
+    reviewed: number;
+    exceptions: { block_id: string; actor: string; reason: string }[];
+    pending: number;
+    exclusions: string[];
+  } | null;
+  id: string;
+  format: string;
+  created: number;
+  filename: string;
+};
 export type Change = {
+  reason?: string;
   block_id: string;
   actor: string;
   actor_label?: string;
@@ -150,13 +190,16 @@ export function proposal(b: Block) {
     ? b.suggestion
     : null;
 }
+export function hasTranslation(b: Block, value = b.target) {
+  return !!plainDocumentText(value, b.meta?.kind === "docx").trim();
+}
 export function counts(blocks: Block[]): Progress {
   const result = { ...emptyProgress };
   for (const b of blocks) {
     if (!editable(b)) continue;
     result.total++;
-    if (b.target.trim()) result.translated++;
-    if (b.status === "approved" && b.target.trim()) result.approved++;
+    if (hasTranslation(b)) result.translated++;
+    if (b.status === "approved" && hasTranslation(b)) result.approved++;
     if (proposal(b)) result.suggestions++;
   }
   return result;

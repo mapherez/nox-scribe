@@ -248,7 +248,11 @@ export function Resources({
                       {glossary
                         ? e.mode === "preserve"
                           ? "Manter original"
-                          : "Tradução preferida"
+                          : e.mode === "mandatory"
+                            ? "Obrigatório"
+                            : e.mode === "forbidden"
+                              ? "Proibido"
+                              : "Tradução preferida"
                         : e.source_lang && e.target_lang
                           ? language(e.source_lang) + " → " + language(e.target_lang)
                           : ""}
@@ -328,19 +332,27 @@ export function Resources({
                   Regra
                   <select value={rule} onChange={(e) => setRule(e.target.value)}>
                     <option value="translate">Tradução preferida</option>
+                    <option value="mandatory">Tradução obrigatória</option>
+                    <option value="forbidden">Tradução proibida</option>
                     <option value="preserve">Manter original</option>
                   </select>
                 </label>
-                {rule === "translate" && (
+                {rule !== "preserve" && (
                   <>
                     <label>
-                      Tradução preferida
+                      {rule === "forbidden"
+                        ? "Termo proibido"
+                        : rule === "mandatory"
+                          ? "Termo obrigatório"
+                          : "Tradução preferida"}
                       <input name="target" required />
                     </label>
-                    <label>
-                      Alternativas admitidas, separadas por vírgulas
-                      <input name="alternatives" />
-                    </label>
+                    {rule !== "forbidden" && (
+                      <label>
+                        Alternativas admitidas, separadas por vírgulas
+                        <input name="alternatives" />
+                      </label>
+                    )}
                   </>
                 )}
               </>

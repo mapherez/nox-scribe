@@ -39,17 +39,8 @@ def frame(delta=None, finish=None):
     return {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}]}
 
 
-class WorkerTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
-        self.db_path = self.root / "scribe.db"
-        self.data_patch = patch.object(worker, "DATA_DIR", self.root)
-        self.path_patch = patch.object(worker, "DB_PATH", self.db_path)
-        self.data_patch.start()
-        self.path_patch.start()
-        self.db = worker.connect()
-        self.db.executescript("""
+def setup_database(db):
+    db.executescript("""
         CREATE TABLE projects(id TEXT, kind TEXT, context TEXT, tone TEXT, audience TEXT, source_lang TEXT, target_lang TEXT);
         CREATE TABLE documents(id TEXT, project_id TEXT, name TEXT, format TEXT, mode TEXT, source_file TEXT, target_file TEXT, blocks TEXT, warnings TEXT, status TEXT);
         CREATE TABLE jobs(id TEXT, project_id TEXT, document_id TEXT, kind TEXT, status TEXT, progress INTEGER, total INTEGER, error TEXT, model TEXT, options TEXT, created INTEGER, updated INTEGER);
@@ -65,13 +56,32 @@ class WorkerTests(unittest.TestCase):
         CREATE TABLE memories(id TEXT, name TEXT);
         CREATE TABLE project_memories(project_id TEXT, memory_id TEXT);
         CREATE TABLE memory_entries(id TEXT, memory_id TEXT, source_lang TEXT, target_lang TEXT, source_hash TEXT, source TEXT, target TEXT, origin_document TEXT, created INTEGER);
-        CREATE TABLE exports(id TEXT, document_id TEXT, format TEXT, path TEXT, created INTEGER);
+        CREATE TABLE exports(id TEXT, document_id TEXT, format TEXT, path TEXT, created INTEGER, source_lang TEXT, target_lang TEXT, summary TEXT);
+        ALTER TABLE documents ADD COLUMN revision INTEGER DEFAULT 1;
+        ALTER TABLE documents ADD COLUMN source_lang TEXT DEFAULT 'en';
+        ALTER TABLE documents ADD COLUMN target_lang TEXT DEFAULT 'pt-PT';
+        ALTER TABLE documents ADD COLUMN pair_reason TEXT DEFAULT '';
+        CREATE TRIGGER document_revision AFTER UPDATE OF blocks,status,warnings,source_lang,target_lang,pair_reason ON documents
+        BEGIN UPDATE documents SET revision=OLD.revision+1 WHERE id=NEW.id; END;
+        CREATE TRIGGER term_revision AFTER INSERT ON glossary_terms BEGIN UPDATE documents SET revision=revision+1; END;
+        PRAGMA user_version=1;
         CREATE TABLE job_effects(job_id TEXT,block_id TEXT,before_state TEXT,after_state TEXT,change_id INTEGER,undone INTEGER DEFAULT 0,PRIMARY KEY(job_id,block_id));
         CREATE TABLE changes(document_id TEXT,block_id TEXT,actor TEXT,action TEXT,before_text TEXT,after_text TEXT,created INTEGER);
         """)
-        self.db.execute(
-            "INSERT INTO projects VALUES('p','technical','','','','en','pt-PT')"
-        )
+    db.execute("INSERT INTO projects VALUES('p','technical','','','','en','pt-PT')")
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db_path = self.root / "scribe.db"
+        self.data_patch = patch.object(worker, "DATA_DIR", self.root)
+        self.path_patch = patch.object(worker, "DB_PATH", self.db_path)
+        self.data_patch.start()
+        self.path_patch.start()
+        self.db = worker.connect()
+        setup_database(self.db)
         (self.root / "files").mkdir()
         self.enterContext(
             patch.dict(
@@ -107,7 +117,7 @@ class WorkerTests(unittest.TestCase):
         source_path.write_text(source)
         target_path.write_text(target)
         self.db.execute(
-            "INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO documents(id,project_id,name,format,mode,source_file,target_file,blocks,warnings,status) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
                 "d",
                 "p",
@@ -130,6 +140,114 @@ class WorkerTests(unittest.TestCase):
         worker.run_once(self.db)
         self.db.execute(
             "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)"
+        )
+
+    def test_useful_context_for_translation_and_review(self):
+        self.queue_translation("Ada picked up the key.\n\nIt was rusty.\n\nShe left.")
+        requests = []
+
+        def completion(request, timeout):
+            data = json.loads(json.loads(request.data)["messages"][1]["content"])
+            requests.append(data)
+            return openai_reply("Tradução." if "text" in data else '{"issue":false}')
+
+        self.http.side_effect = completion
+        worker.run_once(self.db)
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock','{}',3,3)"
+        )
+        worker.run_once(self.db)
+        self.assertEqual(len(requests), 6)
+        for data in (requests[1], requests[4]):
+            self.assertEqual(data["context"]["previous"], "Ada picked up the key.")
+            self.assertEqual(data["context"]["next"], "She left.")
+
+    def test_proposal_risks_are_separate(self):
+        self.add_document(
+            "review", "Open {file} after 5 minutes.", "Abrir {file} após 5 minutos."
+        )
+        worker.run_once(self.db)
+        self.confirm_pairs()
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock','{}',3,3)"
+        )
+        self.http.side_effect = lambda *a, **kw: openai_reply(
+            '{"issue":true,"proposed":"Abrir após 50 minutos."}'
+        )
+        worker.run_once(self.db)
+        block = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )[0]
+        self.assertFalse(block["qa"])
+        self.assertEqual(
+            {q["type"] for q in block["suggestion"].get("qa", [])},
+            {"number", "placeholder"},
+        )
+
+    def test_inference_cannot_overwrite_concurrent_edit(self):
+        self.queue_translation("Open")
+
+        def completion(request, timeout):
+            self.db.execute(
+                """UPDATE documents SET blocks=json_set(blocks,'$[0].target','Manual','$[0].status','edited')"""
+            )
+            return openai_reply("Abrir")
+
+        self.http.side_effect = completion
+        worker.run_once(self.db)
+        block = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )[0]
+        self.assertEqual(block["target"], "Manual")
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM job_effects").fetchone()[0], 0
+        )
+
+    def test_draft_rejects_empty_markup(self):
+        self.add_document(source="One")
+        worker.run_once(self.db)
+        self.db.execute(
+            """UPDATE documents SET format='docx',blocks=json_set(blocks,'$[0].target','<b></b>')"""
+        )
+        self.db.execute(
+            """INSERT INTO jobs VALUES('exp','p','d','export','queued',0,0,'','','{"format":"txt"}',3,3)"""
+        )
+        worker.run_once(self.db)
+        self.assertFalse(self.db.execute("SELECT path FROM exports").fetchall())
+
+    def test_rule_change_during_export(self):
+        self.add_document(source="One")
+        worker.run_once(self.db)
+        self.db.execute(
+            """UPDATE documents SET blocks=json_set(blocks,'$[0].target','Um','$[0].status','approved')"""
+        )
+        self.db.execute(
+            """INSERT INTO jobs VALUES('exp','p','d','export','queued',0,0,'','','{"format":"docx","delivery":"final"}',3,3)"""
+        )
+        render = worker.minimal_docx
+
+        def change(blocks, destination):
+            render(blocks, destination)
+            self.db.execute(
+                "INSERT INTO glossary_terms VALUES('One','Um','[]','translate','g')"
+            )
+
+        with patch.object(worker, "minimal_docx", change):
+            worker.run_once(self.db)
+        self.assertFalse(self.db.execute("SELECT path FROM exports").fetchall())
+        self.assertIn(
+            "409",
+            self.db.execute("SELECT error FROM jobs WHERE id='exp'").fetchone()[0],
+        )
+        self.assertFalse(list((self.root / "files").glob("*/*.docx")))
+
+    def test_incompatible_worker_stops_before_claim(self):
+        self.add_document()
+        self.db.execute("PRAGMA user_version=999")
+        with self.assertRaisesRegex(RuntimeError, "incompatível"):
+            worker.run_once(self.db)
+        self.assertEqual(
+            self.db.execute("SELECT status FROM jobs").fetchone()[0], "queued"
         )
 
     def test_translation_import_inference_and_export(self):
@@ -257,13 +375,26 @@ class WorkerTests(unittest.TestCase):
     def test_review_rejects_mismatched_structure(self):
         self.add_document(mode="review", target="Um único parágrafo.")
         worker.run_once(self.db)
-        job = self.db.execute("SELECT status,error FROM jobs").fetchone()
-        self.assertEqual(job[0], "failed")
-        self.assertIn("estruturas diferentes", job[1])
+        doc = self.db.execute("SELECT * FROM documents").fetchone()
+        self.assertEqual(doc["status"], "needs_confirmation")
+        self.assertIn("estruturas diferentes", doc["warnings"])
+        self.assertIn("posição 2", doc["warnings"])
+        self.assertIn("Second paragraph.", doc["blocks"])
+        self.assertIn("Um único parágrafo.", doc["blocks"])
+        self.http.assert_not_called()
+
+    def confirm_pairs(self):
+        # The Go integration test exercises the actual confirmation route.
+        self.assertEqual(
+            self.db.execute("SELECT status FROM documents").fetchone()[0],
+            "needs_confirmation",
+        )
+        self.db.execute("UPDATE documents SET status='ready'")
 
     def queue_review(self, source, target, thinking=True):
         self.add_document(mode="review", source=source, target=target)
         self.assertTrue(worker.run_once(self.db))
+        self.confirm_pairs()
         self.db.execute(
             "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock',?,2,2)",
             (json.dumps({"enable_thinking": thinking}),),
@@ -783,6 +914,103 @@ class WorkerTests(unittest.TestCase):
             ["b2", "b4"],
         )
 
+    def test_lossless_text_and_markdown(self):
+        for fmt, raw, translations, expected in [
+            (
+                "txt",
+                "  Café 日本\r\n\r\n\r\n  Olá",
+                ["Café 日本", "Olá"],
+                "  Café 日本\r\n\r\n\r\n  Olá",
+            ),
+            ("md", "- Open\n- Save", ["Abrir", "Guardar"], "- Abrir\n- Guardar"),
+            (
+                "md",
+                "# Files\r\n  1. [Open](../files/a.md#b) `rm`\r\n~~~py\nfoo()\n~~~\n| Save | Close |\n| --- | --- |\n![Image](x.jpg)",
+                ["Ficheiros", "Abrir", "Guardar", "Fechar"],
+                "# Ficheiros\r\n  1. [Abrir](../files/a.md#b) `rm`\r\n~~~py\nfoo()\n~~~\n| Guardar | Fechar |\n| --- | --- |\n![Image](x.jpg)",
+            ),
+        ]:
+            with self.subTest(fmt=fmt, raw=raw):
+                path = self.root / ("test." + fmt)
+                path.write_bytes(raw.encode())
+                blocks, _ = worker.text_blocks(path, fmt)
+                editable = [b for b in blocks if worker.editable_block(b)]
+                self.assertEqual(len(editable), len(translations))
+                for block, translated in zip(editable, translations):
+                    self.assertNotRegex(block["source"], r"rm|foo|\.md|\||\r|\n|^- ")
+                    block["target"] = translated
+                self.assertEqual(worker.render_text(blocks), expected)
+
+    def test_field_spanning_paragraphs_and_mixed_run_styles(self):
+        path = self.root / "fields.docx"
+        xml = f"""<w:document xmlns:w="{worker.NS["w"]}"><w:body>
+        <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>
+        <w:p><w:r><w:t>Calculated</w:t></w:r></w:p>
+        <w:p><w:r><w:fldChar w:fldCharType="end"/></w:r>
+        <w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>Red</w:t></w:r>
+        <w:r><w:rPr><w:color w:val="0000FF"/></w:rPr><w:t>Blue</w:t></w:r></w:p>
+        </w:body></w:document>"""
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+        blocks, warnings = worker.docx_blocks(path)
+        editable = [b for b in blocks if worker.editable_block(b)]
+        self.assertEqual([b["source"] for b in editable], ["Red", "Blue"])
+        self.assertTrue(any("Calculated" in w for w in warnings))
+        for b, text in zip(editable, ["Vermelho", "Azul"]):
+            b["target"] = text
+        output = self.root / "translated.docx"
+        worker.export_docx(path, blocks, output)
+        with zipfile.ZipFile(output) as archive:
+            root = worker.ET.fromstring(archive.read("word/document.xml"))
+            self.assertEqual(
+                [t.text for t in root.iter(worker.W + "t")],
+                ["Calculated", "Vermelho", "Azul"],
+            )
+            self.assertEqual(
+                [t.get(worker.W + "val") for t in root.iter(worker.W + "color")],
+                ["FF0000", "0000FF"],
+            )
+
+    def test_docx_preserves_anchors_entities_breaks_and_disabled_styles(self):
+        source = self.root / "mixed.docx"
+        result = self.root / "result.docx"
+        xml = f"""<w:document xmlns:w="{worker.NS["w"]}"><w:body>
+        <w:p><w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>A &amp; B &lt; 5</w:t></w:r>
+        <w:hyperlink w:anchor="local"><w:r><w:t>Link</w:t></w:r></w:hyperlink>
+        <w:r><w:rPr><w:i/></w:rPr><w:t>middle</w:t></w:r>
+        <w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:t>end</w:t></w:r></w:p>
+        <w:p><w:r><w:br w:type="page"/></w:r></w:p></w:body></w:document>"""
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+            archive.writestr("word/_rels/document.xml.rels", b"relations")
+        blocks, _ = worker.docx_blocks(source)
+        self.assertNotIn("<b>", blocks[0]["meta"]["rich_source"])
+        for block in blocks:
+            block["target"] = block["meta"]["rich_source"]
+        worker.export_docx(source, blocks, result)
+        with zipfile.ZipFile(result) as archive:
+            self.assertEqual(archive.read("word/document.xml"), xml.encode())
+        for block in blocks:
+            block["target"] = (
+                block["target"]
+                .replace("A &amp; B", "B &amp; C")
+                .replace("middle", "meio")
+                .replace("end", "fim")
+            )
+        worker.export_docx(source, blocks, result)
+        with zipfile.ZipFile(result) as archive:
+            self.assertEqual(archive.read("word/_rels/document.xml.rels"), b"relations")
+            root = worker.ET.fromstring(archive.read("word/document.xml"))
+            self.assertEqual(
+                [t.text for t in root.iter(worker.W + "t")],
+                ["B & C < 5", "Link", "meio", "fim"],
+            )
+            self.assertEqual(
+                root.find(".//w:br", worker.NS).get(worker.W + "type"), "page"
+            )
+            self.assertIsNotNone(root.find(".//w:footnoteReference", worker.NS))
+            self.assertIsNotNone(root.find(".//w:i", worker.NS))
+
     def test_markdown_code_is_protected_across_blank_lines(self):
         path = self.root / "sample.md"
         path.write_text("# Title\n\n```python\nx = 1\n\ny = 2\n```\n\nBody.\n")
@@ -807,6 +1035,41 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(translated[0]["source"], "Olá mundo")
         self.assertIn("<b>mundo</b>", translated[0]["meta"]["rich_source"])
 
+    def test_external_docx_loss_of_emphasis_and_exclusions_survive_review(self):
+        self.add_document("review")
+        source = self.root / "files/source.txt"
+        target = self.root / "files/target.txt"
+        self.db.execute("UPDATE documents SET format='docx'")
+        worker.minimal_docx([{"target": "Hello <b>world</b>"}], source)
+        worker.minimal_docx([{"target": "Olá mundo"}], target)
+        header = f'<w:hdr xmlns:w="{worker.NS["w"]}"><w:p><w:r><w:t>Só no destino</w:t></w:r></w:p></w:hdr>'
+        with zipfile.ZipFile(target, "a") as archive:
+            archive.writestr("word/header1.xml", header)
+            archive.writestr("word/comments.xml", "<comments/>")
+        worker.run_once(self.db)
+        self.confirm_pairs()
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock','{}',2,2)"
+        )
+        self.http.side_effect = [openai_reply('{"issue":false}')]
+        worker.run_once(self.db)
+        block = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )[0]
+        self.assertEqual(block["status"], "reviewed")
+        self.assertIn("formatting", [q["type"] for q in block["qa"]])
+        self.db.execute(
+            """INSERT INTO jobs VALUES('exp','p','d','export','queued',0,0,'','','{"format":"docx"}',3,3)"""
+        )
+        worker.run_once(self.db)
+        path, summary = self.db.execute("SELECT path,summary FROM exports").fetchone()
+        self.assertIn("comentários", summary)
+        self.assertIn("header1.xml", summary)
+        self.assertIn("Só no destino", summary)
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(archive.read("word/header1.xml"), header.encode())
+            self.assertIn("word/comments.xml", archive.namelist())
+
     def test_docx_external_review_preserves_translated_emphasis(self):
         source = self.root / "files" / "source.docx"
         target = self.root / "files" / "target.docx"
@@ -814,7 +1077,7 @@ class WorkerTests(unittest.TestCase):
         worker.minimal_docx([{"target": "Hello <b>world</b>"}], source)
         worker.minimal_docx([{"target": "Olá <b>mundo</b>"}], target)
         self.db.execute(
-            "INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO documents(id,project_id,name,format,mode,source_file,target_file,blocks,warnings,status) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
                 "d",
                 "p",
@@ -905,6 +1168,51 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(seen["request"].data)["model"], "local-model")
         self.assertEqual(seen["handlers"][0].proxies, {})
 
+    def test_shared_checks(self):
+        path = Path(__file__).resolve().parents[1] / "internal/app/testdata/checks.json"
+        for source, target, expected, *rule in json.loads(path.read_text()):
+            with self.subTest(source=source):
+                terms = (
+                    []
+                    if not rule
+                    else [
+                        dict(
+                            source=rule[0],
+                            target=rule[1],
+                            mode=rule[2],
+                            alternatives=json.dumps(rule[3:]),
+                        )
+                    ]
+                )
+                codes = [q["type"] for q in worker.qa(source, target, terms)]
+                if expected:
+                    self.assertIn(expected, codes)
+                else:
+                    self.assertFalse(codes)
+
+    def test_lighthouse_without_model(self):
+        folder = Path(__file__).resolve().parents[1] / "Docs/amostras"
+        self.add_document(
+            "review",
+            (folder / "original-en.txt").read_text(),
+            (folder / "revisao-pt-PT.txt").read_text(),
+        )
+        self.db.executescript("""
+        INSERT INTO glossaries VALUES('g');
+        INSERT INTO project_glossaries VALUES('p','g');
+        INSERT INTO glossary_terms VALUES('file','ficheiro','[]','mandatory','g');
+        """)
+        worker.run_once(self.db)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        entries = [block for block in blocks if worker.editable_block(block)]
+        self.assertEqual(len(entries), 16)
+        alerts = {i for i, b in enumerate(entries, 1) if b["qa"]}
+        self.assertTrue({6, 7, 8, 10, 14} <= alerts, alerts)
+        self.assertFalse({1, 5, 9, 13, 15, 16} & alerts, alerts)
+        self.http.assert_not_called()
+
     def test_qa_flags_glossary_placeholder_and_number(self):
         terms = [
             {
@@ -929,7 +1237,9 @@ class WorkerTests(unittest.TestCase):
             [
                 {
                     "type": "number",
-                    "message": "number: original ['23']; tradução ['24'].",
+                    "id": "number:1:23|24",
+                    "severity": "major",
+                    "message": "number: original [23]; tradução [24].",
                 }
             ],
         )

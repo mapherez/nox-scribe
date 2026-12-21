@@ -21,16 +21,23 @@ A inferência fica na máquina do utilizador. O primeiro servidor suportado é o
 
 ### Progresso da implementação
 
-- [ ] E0 — Reproduzir os problemas e preparar testes isolados.
-- [ ] E1 — Fixar línguas e versões e impedir uma entrega indevida.
-- [ ] E2 — Proteger ficheiros e confirmar o alinhamento de traduções externas.
+- [x] E0 — Reproduzir os problemas e preparar testes isolados.
+- [x] E1 — Fixar línguas e versões e impedir uma entrega indevida.
+- [x] E2 — Proteger ficheiros e confirmar o alinhamento de traduções externas.
 - [ ] E3 — Unificar as verificações e as decisões sobre avisos.
 - [ ] E4 — Dar contexto útil, terminologia e memória ao modelo.
 - [ ] E5 — Rever problema a problema e facilitar a leitura humana.
 - [ ] E6 — Isolar o oMLX e encadear tradução e revisão com retoma.
 - [ ] E7 — Validar o percurso completo, desempenho e atualização.
 
-**Registo de execução** — Ainda não iniciado. Começar por E0. Substituir esta linha ao avançar. Usar uma linha por etapa com data, alterações, evidência dos testes e próximo passo.
+**Registo de execução** —
+
+- E0 · 2026-12-21 · 8a4293b (v1.0.6). Árvore limpa. `npm run prepush` e Chrome (14/14) passaram com acesso às caches. Base temporária anterior à migração, dois projetos, papéis, recursos, simulador e edição durante inferência. Antes das correções, aprovação, troca de par e aplicação destrutiva devolveram 200, versão final 201, vizinho apenas com quebras de linha e DOCX vazio exportado. Segue E1.
+- Medição inicial · `python3 -B worker/benchmark.py`, mediana de três passagens para 100, 500, 1000 e 2000 segmentos, respetivamente 0,026 / 0,602 / 2,360 / 9,350 s e 2 824 350 / 71 221 750 / 287 191 500 / 1 153 383 000 bytes. `SCRIBE_BENCH=1 go test -count=1 -v -run TestDocumentReadCost ./internal/app`, mediana de 31 listagens de um documento em base temporária 101 / 358 / 691 / 1417 µs, resposta 304 com 0 bytes em todos os casos.
+- E1 · 2026-12-21 · Migração transacional, línguas por documento, revisões, decisões justificadas e entregas separadas. A1 exercitado em Go e Python, incluindo restauro, interrupção, retoma, anulação, edição concorrente, revisão de regras durante a escrita e proposta antiga. Chrome confirmou o tipo e a revisão enviados. Segue E2.
+- E2 · 2026-12-21 · TXT/Markdown protegidos, regiões DOCX e pré-visualização externa com confirmação. Passaram testes de CRLF, listas após edição, proposta e anulação, estilos desligados, entidades, âncoras, tabelas, exclusões, pares trocados em Chrome e preservação da ordem no destino. A primeira diferença estrutural é indicada e o teste da API confirmou que guardar uma lacuna, reabrir e corrigir os pares mantém as posições. O ensaio adicional de campo DOCX com vários parágrafos e cores diferentes passou. Segue E3. Word e LibreOffice não encontrados em `/Applications`.
+- E3 · 2026-12-21 · Em curso. Contrato partilhado, controlos na importação, aprovação e entrega, verificação sem IA e ligações entre repetições. A amostra deteta 6, 7, 8, 10 e 14 sem falsos alertas nos controlos. Falta individualizar ocorrências múltiplas, ampliar os casos ambíguos, nomes e tratamento e concluir a matriz de decisões. Dos casos iniciais de E4/E5, passaram a vizinhança útil e a pré-visualização dos riscos da proposta. E4–E7 continuam por concluir.
+- Medição intermédia · 2026-12-21 · Mesmos comandos de E0. 0,027 / 0,618 / 2,438 / 9,690 s e 2 596 050 / 65 480 250 / 264 208 500 / 1 061 417 000 bytes. Listagens 104 / 388 / 864 / 1707 µs, resposta inalterada com 0 bytes. A lista ainda lê os blocos. Inferência simulada, sem ensaio linguístico real. Passaram `npm run prepush`, `go vet ./...`, testes Go sem cache, 38 testes Python, 14 da interface, 16 no Chrome e `git diff --check`. Compose validado com dados fictícios. Imagem construída e worker `--once` iniciado sem rede, com fila sintética vazia. A integração completa API → SQLite → Python foi testada localmente fora do contentor.
 
 ## O que já existe e deve continuar a funcionar
 

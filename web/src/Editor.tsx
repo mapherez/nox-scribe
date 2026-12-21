@@ -1,3 +1,4 @@
+import { AlignmentPreview } from "./WorkspaceViews";
 import { ExcerptSelection, type ExcerptPick } from "./ExcerptSelection";
 import { MemoryExcerpt, SegmentMemory } from "./MemoryExcerpt";
 import { UndoTask } from "./UndoTask";
@@ -22,6 +23,8 @@ import {
   counts,
   editable,
   language,
+  languagePattern,
+  hasTranslation,
   plainDocumentText,
   sectionAt,
   positionKey,
@@ -44,7 +47,7 @@ import {
 } from "./workspace";
 
 type Filter = "all" | "missing" | "pending" | "suggestions" | "warnings";
-type Panel = "undo" | "export" | "history" | "glossary" | "memory" | "options" | null;
+type Panel = "verify" | "undo" | "export" | "history" | "glossary" | "memory" | "options" | null;
 export type LeaveGuard = MutableRefObject<(() => Promise<boolean>) | null>;
 const jobLabels: Record<string, string> = {
   import: "Importação",
@@ -54,6 +57,9 @@ const jobLabels: Record<string, string> = {
 };
 const changeLabels: Record<string, string> = {
   edit: "Editou a tradução",
+  confirm_import: "Confirmou a importação",
+  save_alignment: "Guardou os pares",
+  confirm_languages: "Confirmou as línguas",
   approve: "Aprovou o segmento",
   ai_translate: "Tradução automática",
   ai_review: "Revisão automática",
@@ -67,9 +73,9 @@ const changeLabels: Record<string, string> = {
 function matches(b: Block, filter: Filter) {
   switch (filter) {
     case "missing":
-      return !b.target.trim();
+      return !hasTranslation(b);
     case "pending":
-      return b.status !== "approved" || !b.target.trim();
+      return b.status !== "approved" || !hasTranslation(b);
     case "suggestions":
       return !!proposal(b);
     case "warnings":
@@ -80,7 +86,7 @@ function matches(b: Block, filter: Filter) {
 }
 export function Editor({
   user,
-  project,
+  project: profile,
   id,
   initialPage,
   navigate,
@@ -96,6 +102,11 @@ export function Editor({
   const workspaceRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [doc, setDoc] = useState<Doc | null>(null);
+  const project = {
+    ...profile,
+    source_lang: doc?.source_lang || profile.source_lang,
+    target_lang: doc?.target_lang || profile.target_lang,
+  };
   const current = useRef<Doc | null>(null);
   const validator = useRef("");
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -439,6 +450,13 @@ export function Editor({
       choose(active?.id || segments[0]?.id || "");
     } else choose(blockId || active?.id || segments[0]?.id || "");
   };
+  function showSegment(blockId: string) {
+    setPanel(null);
+    setSectionId("");
+    setQuery("");
+    setFilter("all");
+    choose(blockId, true);
+  }
   const selectFilter = (f: Filter, scope = scoped, focus = false) => {
     setFilter(f);
     const first = scope.find((b) => matches(b, f));
@@ -492,12 +510,16 @@ export function Editor({
         action,
         target: latest.target,
         base_target: latest.target,
+        base_version: latest.version,
         base_status: latest.status,
         ...extra,
       };
       if (action === "dismiss_qa") {
         const index =
-          latest.qa?.findIndex((q) => q.message === extra.qa_message && !q.dismissed) ?? -1;
+          latest.qa?.findIndex(
+            (q) =>
+              (extra.qa_id ? q.id === extra.qa_id : q.message === extra.qa_message) && !q.dismissed,
+          ) ?? -1;
         if (index < 0) {
           setMessage("O aviso já foi resolvido.");
           return;
@@ -531,11 +553,17 @@ export function Editor({
         );
     });
   }
-  function start(kind: "translate" | "review" | "export", missingOnly = true) {
+  function start(
+    kind: "translate" | "review" | "export",
+    missingOnly = true,
+    delivery?: "draft" | "final",
+  ) {
     if (kind !== "export" && customRange && !validRange) return;
     void writing(async () => {
       await request(path + "/jobs", "POST", {
         kind,
+        delivery,
+        revision: delivery ? doc?.revision : undefined,
         model,
         format: format || doc?.format,
         missing_only: kind === "translate" && missingOnly,
@@ -556,7 +584,7 @@ export function Editor({
       active &&
       (active.status !== "approved" || !!drafts.draft(active.id)) &&
       !proposal(active) &&
-      (drafts.draft(active.id)?.value ?? active.target).trim()
+      hasTranslation(active, drafts.draft(active.id)?.value)
     )
       void decide(active, "approve");
   };
@@ -577,7 +605,7 @@ export function Editor({
     !locked &&
     (active.status !== "approved" || !!drafts.draft(active.id)) &&
     !proposal(active) &&
-    !!(drafts.draft(active.id)?.value ?? active.target).trim();
+    !!hasTranslation(active, drafts.draft(active.id)?.value);
   const ready = doc?.status === "ready";
   useLayoutEffect(() => {
     const toolbar = toolbarRef.current;
@@ -715,7 +743,13 @@ export function Editor({
                     done={() => navigate(project.id)}
                   />
                 )}
-                <button className="button" onClick={() => setPanel("export")}>
+                <button
+                  className="button"
+                  onClick={() => {
+                    setPanel("export");
+                    void refresh();
+                  }}
+                >
                   <Icon name="download" />
                   {reader ? "Versões" : "Exportar"}
                 </button>
@@ -739,29 +773,92 @@ export function Editor({
                 </div>
               </Notice>
             )}
-            {doc.status === "needs_confirmation" && (
+            {doc.pair_reason && (
               <Notice>
-                <strong>Partes do documento exigem confirmação</strong>
-                <ul>
-                  {doc.warnings?.map((w) => (
-                    <li key={w}>{w}</li>
-                  ))}
-                </ul>
+                <strong>Confirma as línguas deste documento</strong>
+                <p>{doc.pair_reason}</p>
                 {!reader && (
-                  <button
-                    className="button"
-                    onClick={() =>
+                  <form
+                    className="stack"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const data = new FormData(e.currentTarget);
                       void writing(async () => {
-                        await request(path + "/confirm", "POST");
+                        await request(path + "/languages", "POST", {
+                          ...Object.fromEntries(data),
+                          revision: doc.revision,
+                        });
                         await refresh();
-                      })
-                    }
+                      });
+                    }}
                   >
-                    Continuar com estas limitações
-                  </button>
+                    <label>
+                      Origem
+                      <input
+                        name="source_lang"
+                        defaultValue={doc.source_lang}
+                        required
+                        pattern={languagePattern}
+                      />
+                    </label>
+                    <label>
+                      Destino
+                      <input
+                        name="target_lang"
+                        defaultValue={doc.target_lang}
+                        required
+                        pattern={languagePattern}
+                      />
+                    </label>
+                    <button className="button">Confirmar línguas</button>
+                  </form>
                 )}
               </Notice>
             )}
+            {doc.status === "needs_confirmation" &&
+              (doc.blocks?.some((b) => b.meta?.pair_index !== undefined || b.meta?.unmatched) ? (
+                <AlignmentPreview
+                  key={doc.revision}
+                  doc={doc}
+                  locked={locked}
+                  reader={reader}
+                  onConfirm={(pairs, pending) =>
+                    void writing(async () => {
+                      await request(path + "/confirm", "POST", {
+                        pairs,
+                        pending,
+                        revision: doc.revision,
+                      });
+                      setMessage(
+                        pending ? "Pares guardados para continuar." : "Pares confirmados.",
+                      );
+                      await refresh();
+                    })
+                  }
+                />
+              ) : (
+                <Notice>
+                  <strong>Partes do documento exigem confirmação</strong>
+                  <ul>
+                    {doc.warnings?.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                  {!reader && (
+                    <button
+                      className="button"
+                      onClick={() =>
+                        void writing(async () => {
+                          await request(path + "/confirm", "POST");
+                          await refresh();
+                        })
+                      }
+                    >
+                      Continuar com estas limitações
+                    </button>
+                  )}
+                </Notice>
+              ))}
             {failed && (
               <Notice error>
                 <strong>
@@ -901,6 +998,19 @@ export function Editor({
                         Rever {scopeName}
                       </button>
                     </div>
+                    <button
+                      className="text-action"
+                      disabled={locked}
+                      onClick={() =>
+                        void writing(async () => {
+                          validator.current = "";
+                          await refresh();
+                          setPanel("verify");
+                        })
+                      }
+                    >
+                      Verificar documento
+                    </button>
                     <details className="task-settings">
                       <summary>
                         <Icon name="settings" />
@@ -1161,6 +1271,7 @@ export function Editor({
             {
               export: reader ? "Versões disponíveis" : "Exportar documento",
               history: "Histórico de alterações",
+              verify: "Verificar documento",
               glossary: "Glossário do projeto",
               memory: "Memória de tradução",
               options: "Opções do editor",
@@ -1172,6 +1283,46 @@ export function Editor({
             <Notice error onClose={() => setError("")}>
               {error}
             </Notice>
+          )}
+          {panel === "verify" && (
+            <div className="stack">
+              <p>
+                Verificação local · {segments.length} segmentos · {warnings} com avisos ·{" "}
+                {
+                  segments.filter(
+                    (b) => b.reviewed_version != null && b.reviewed_version === b.version,
+                  ).length
+                }{" "}
+                revistos pela IA na versão atual
+              </p>
+              {segments
+                .filter((b) => b.qa?.some((q) => !q.dismissed))
+                .map((b) => (
+                  <button key={b.id} className="text-action" onClick={() => showSegment(b.id)}>
+                    Segmento {numbers.get(b.id)} ·{" "}
+                    {b.qa
+                      ?.filter((q) => !q.dismissed)
+                      .map((q) => q.message)
+                      .join(" · ")}
+                  </button>
+                ))}
+              {!!doc.divergences?.length && <h3>Traduções diferentes do mesmo original</h3>}
+              {doc.divergences?.map((group) => (
+                <article key={group[0]} className="stack">
+                  <strong>{segments[(numbers.get(group[0]) || 1) - 1]?.source}</strong>
+                  {group.map((blockId) => (
+                    <button
+                      key={blockId}
+                      className="text-action"
+                      onClick={() => showSegment(blockId)}
+                    >
+                      Segmento {numbers.get(blockId)} ·{" "}
+                      {segments[(numbers.get(blockId) || 1) - 1]?.target}
+                    </button>
+                  ))}
+                </article>
+              ))}
+            </div>
           )}
           {panel === "export" && (
             <ExportSheet
@@ -1193,7 +1344,8 @@ export function Editor({
                 selectFilter(f, segments, true);
               }}
               onDeleted={() => void refresh()}
-              onExport={() => start("export")}
+              openBlock={showSegment}
+              onExport={(delivery) => start("export", true, delivery)}
             />
           )}
           {panel === "history" && (
@@ -1216,6 +1368,7 @@ export function Editor({
                     {h.actor === user.Subject ? user.Name || user.Email : h.actor_label || h.actor}{" "}
                     · {timeLabel(h.created)}
                   </small>
+                  {h.reason && <p>{h.reason}</p>}
                   {h.before !== h.after && (
                     <p className="prose">
                       <Diff before={h.before} after={h.after} />

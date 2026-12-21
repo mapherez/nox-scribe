@@ -89,15 +89,7 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 	t.Setenv("NOX_SCRIBE_DATA_DIR", dir)
 	t.Setenv("OMLX_BASE_URL", fixture.URL+"/v1")
 	t.Setenv("OMLX_API_KEY", "fixture-key")
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	runWorker := func() {
-		t.Helper()
-		cmd := exec.CommandContext(ctx, "python3", "-B", filepath.Join("..", "..", "worker", "scribe_worker.py"), "--once")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("worker: %v: %s", err, output)
-		}
-	}
+	runWorker := func() { runWorkerOnce(t) }
 	runWorker()
 	approve := documentRequest("PATCH", "/blocks/b0", `{"action":"approve","target":""}`)
 	approve.SetPathValue("block", "b0")
@@ -125,5 +117,15 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 	download.SetPathValue("export", exports[0].ID)
 	if got := call(s.downloadExport, download, 200).Body.String(); got != translated {
 		t.Fatalf("exported %q, want %q", got, translated)
+	}
+}
+
+func runWorkerOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "python3", "-B", filepath.Join("..", "..", "worker", "scribe_worker.py"), "--once")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("worker: %v: %s", err, output)
 	}
 }

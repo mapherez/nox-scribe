@@ -19,6 +19,7 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
+from text_layout import text_blocks, render_text
 from xml.etree import ElementTree as ET
 
 DATA_DIR = Path(os.getenv("NOX_SCRIBE_DATA_DIR", "/data"))
@@ -38,93 +39,6 @@ def connect() -> sqlite3.Connection:
 
 def normalized_hash(value: str) -> str:
     return hashlib.sha256(" ".join(value.lower().split()).encode()).hexdigest()
-
-
-def text_blocks(path: Path, fmt: str) -> tuple[list[dict], list[str]]:
-    content = path.read_text(encoding="utf-8-sig")
-    if fmt == "md":
-        blocks = []
-        prose = []
-        code = []
-        fenced = False
-
-        def emit(value: str, kind: str):
-            if value:
-                meta = {"kind": kind, "path": str(len(blocks))}
-                if kind == "text":
-                    marker = re.match(
-                        r"^(\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s))", value
-                    )
-                    if marker:
-                        meta["prefix"] = marker.group(1)
-                    if value.endswith("\n"):
-                        meta["newline"] = True
-                blocks.append(
-                    {
-                        "id": f"b{len(blocks)}",
-                        "source": value,
-                        "target": value if kind in {"separator", "code"} else "",
-                        "status": "protected"
-                        if kind in {"separator", "code"}
-                        else "pending",
-                        "meta": meta,
-                    }
-                )
-
-        def flush_prose():
-            if prose:
-                emit("".join(prose), "text")
-                prose.clear()
-
-        for line in content.splitlines(keepends=True):
-            if fenced:
-                code.append(line)
-                if re.match(r"^\s*```", line):
-                    emit("".join(code), "code")
-                    code.clear()
-                    fenced = False
-            elif re.match(r"^\s*```", line):
-                flush_prose()
-                code.append(line)
-                fenced = True
-            elif not line.strip():
-                flush_prose()
-                emit(line, "separator")
-            elif re.match(r"^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s|\|)", line):
-                flush_prose()
-                emit(line, "text")
-            else:
-                prose.append(line)
-        flush_prose()
-        if code:
-            emit("".join(code), "code")
-        return blocks, []
-    parts = re.split(r"(\n\s*\n)", content)
-    blocks = []
-    for idx, part in enumerate(parts):
-        if not part:
-            continue
-        if part.isspace():
-            blocks.append(
-                {
-                    "id": f"b{len(blocks)}",
-                    "source": part,
-                    "target": part,
-                    "status": "protected",
-                    "meta": {"kind": "separator", "path": str(idx)},
-                }
-            )
-            continue
-        blocks.append(
-            {
-                "id": f"b{len(blocks)}",
-                "source": part,
-                "target": "",
-                "status": "pending",
-                "meta": {"kind": "text", "path": str(idx)},
-            }
-        )
-    return blocks, []
 
 
 def paragraphs(root: ET.Element):
@@ -175,8 +89,17 @@ def paragraph_content(paragraph: ET.Element) -> tuple[str, str, bool]:
             continue
         plain.append(value)
         rpr = child.find("w:rPr", NS)
-        bold = rpr is not None and rpr.find("w:b", NS) is not None
-        italic = rpr is not None and rpr.find("w:i", NS) is not None
+
+        def enabled(name):
+            node = rpr.find("w:" + name, NS) if rpr is not None else None
+            return node is not None and node.get(W + "val", "1").lower() not in (
+                "0",
+                "false",
+                "off",
+            )
+
+        bold = enabled("b")
+        italic = enabled("i")
         segment = html.escape(value, quote=False)
         if italic:
             segment = "<i>" + segment + "</i>"
@@ -184,6 +107,49 @@ def paragraph_content(paragraph: ET.Element) -> tuple[str, str, bool]:
             segment = "<b>" + segment + "</b>"
         rich.append(segment)
     return "".join(plain), "".join(rich), has_unsupported
+
+
+def document_regions(root):
+    """Use immutable child positions as anchors, including fields across paragraphs."""
+    depth = 0
+    for path, paragraph in paragraphs(root):
+        regions = []
+        start = None
+        style = ()
+        for index, child in enumerate(paragraph):
+            simple = (
+                child.tag == W + "r"
+                and not depth
+                and all(part.tag in (W + "t", W + "rPr") for part in child)
+            )
+            for field in child.iter(W + "fldChar"):
+                kind = field.get(W + "fldCharType")
+                if kind == "begin":
+                    depth += 1
+                elif kind == "end":
+                    depth = max(0, depth - 1)
+            # Bold and italic are editable inline. All other style changes
+            # start a separate region so replacement cannot merge them.
+            current = tuple(
+                ET.tostring(prop)
+                for prop in child.findall("w:rPr/*", NS)
+                if prop.tag not in (W + "b", W + "i")
+            )
+            if start is not None and (not simple or current != style):
+                regions.append((start, index))
+                start = None
+            if simple and start is None:
+                start = index
+                style = current
+        if start is not None:
+            regions.append((start, len(paragraph)))
+        yield path, paragraph, regions
+
+
+def region_content(paragraph, start, end):
+    fragment = ET.Element(W + "p")
+    fragment.extend(paragraph[start:end])
+    return paragraph_content(fragment)[:2]
 
 
 def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
@@ -196,36 +162,62 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
         ):
             raise ValueError("O DOCX excede o limite seguro de expansão (100 MiB).")
         root = ET.fromstring(archive.read("word/document.xml"))
+        if "word/comments.xml" in archive.namelist():
+            warnings.append("O DOCX inclui comentários que se mantêm na cópia.")
+        if any(name.startswith("docProps/") for name in archive.namelist()):
+            warnings.append(
+                "O DOCX inclui propriedades do ficheiro que se mantêm na cópia."
+            )
+        if any(tag.tag in {W + "ins", W + "del"} for tag in root.iter()):
+            warnings.append(
+                "As revisões registadas serão conservadas sem processamento."
+            )
         for name in archive.namelist():
             if re.match(r"word/(header|footer|footnotes|endnotes)\d*\.xml$", name):
                 try:
                     extra = ET.fromstring(archive.read(name))
-                    if any((item.text or "").strip() for item in extra.iter(W + "t")):
+                    text = " ".join(
+                        (item.text or "").strip() for item in extra.iter(W + "t")
+                    ).strip()
+                    if text:
                         warnings.append(
-                            f"Texto em {name} não será traduzido nem revisto."
+                            f"Texto em {name} fora do processamento · {text}"
                         )
                 except ET.ParseError:
                     warnings.append(f"Não foi possível inspecionar {name}.")
-        if any(
-            (item.text or "").strip()
-            for box in root.iter(W + "txbxContent")
-            for item in box.iter(W + "t")
+        for tag, description in (
+            ("txbxContent", "caixa de texto"),
+            ("sdt", "controlo de conteúdo"),
         ):
-            warnings.append("Texto em caixas de texto não será traduzido nem revisto.")
-        if any(
-            (item.text or "").strip()
-            for control in root.iter(W + "sdt")
-            for item in control.iter(W + "t")
-        ):
-            warnings.append(
-                "Texto em controlos de conteúdo não será traduzido nem revisto."
-            )
+            for container in root.iter(W + tag):
+                text = " ".join(
+                    (item.text or "").strip() for item in container.iter(W + "t")
+                ).strip()
+                if text:
+                    warnings.append(
+                        f"Texto em {description} fora do processamento · {text}"
+                    )
     blocks = []
-    for path_id, paragraph in paragraphs(root):
-        plain, rich, unsupported = paragraph_content(paragraph)
-        if unsupported:
+    for path_id, paragraph, regions in document_regions(root):
+        covered = {index for start, end in regions for index in range(start, end)}
+        if any(
+            index not in covered
+            and child.tag != W + "pPr"
+            and (
+                any(t.text for t in child.iter(W + "t"))
+                or child.find("w:drawing", NS) is not None
+            )
+            for index, child in enumerate(paragraph)
+        ):
+            protected = " ".join(
+                t.text or ""
+                for index, child in enumerate(paragraph)
+                if index not in covered
+                for t in child.iter(W + "t")
+            ).strip()
             warnings.append(
-                f"O parágrafo {path_id} contém hiperligação ou imagem; esses elementos ficarão no original."
+                f"Elementos protegidos no parágrafo {path_id} ficam inalterados."
+                + (" · " + protected if protected else "")
             )
         style = paragraph.find("w:pPr/w:pStyle", NS)
         heading = paragraph.find("w:pPr/w:outlineLvl", NS)
@@ -236,20 +228,23 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
             )
             is not None
         )
-        blocks.append(
-            {
-                "id": f"b{len(blocks)}",
-                "source": plain,
-                "target": "",
-                "status": "pending" if plain.strip() else "protected",
-                "meta": {
-                    "kind": "docx",
-                    "path": path_id,
-                    "rich_source": rich,
-                    "heading": is_heading,
-                },
-            }
-        )
+        for number, (start, end) in enumerate(regions or [(0, 0)]):
+            plain, rich = region_content(paragraph, start, end)
+            blocks.append(
+                {
+                    "id": f"b{len(blocks)}",
+                    "source": plain,
+                    "target": "",
+                    "status": "pending" if plain.strip() else "protected",
+                    "meta": {
+                        "kind": "docx",
+                        "path": path_id,
+                        "region": [start, end],
+                        "rich_source": rich,
+                        "heading": is_heading and number == 0,
+                    },
+                }
+            )
     return blocks, warnings
 
 
@@ -257,6 +252,17 @@ def load_blocks(path: Path, fmt: str) -> tuple[list[dict], list[str]]:
     if fmt == "docx":
         return docx_blocks(path)
     return text_blocks(path, fmt)
+
+
+def emphasis_changed(original, target):
+    return any(original.count(tag) != target.count(tag) for tag in ("<b>", "<i>"))
+
+
+def formatting_warning():
+    return {
+        "type": "formatting",
+        "message": "Confere a ênfase do original e da tradução.",
+    }
 
 
 def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
@@ -270,40 +276,65 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         target, target_warnings = load_blocks(
             Path(document["target_file"]), document["format"]
         )
-        warnings.extend(target_warnings)
-        mismatch = next(
-            (
-                index
-                for index, (a, b) in enumerate(zip(source, target), start=1)
-                if a["meta"]["kind"] != b["meta"]["kind"]
-                or (
-                    document["format"] == "docx"
-                    and a["meta"]["path"] != b["meta"]["path"]
-                )
-                or (
-                    document["format"] == "md"
-                    and a["meta"].get("prefix", "") != b["meta"].get("prefix", "")
-                )
-            ),
-            None,
-        )
-        if mismatch is not None or len(source) != len(target):
-            position = mismatch or min(len(source), len(target)) + 1
-            raise ValueError(
-                f"O original e a tradução têm estruturas diferentes a partir do bloco {position}. Verifica os parágrafos e as tabelas junto desse ponto."
+        warnings = ["Original · " + warning for warning in warnings] + [
+            "Tradução · " + warning for warning in target_warnings
+        ]
+        originals = [b for b in source if editable_block(b)]
+        targets = [b for b in target if editable_block(b)]
+        terms = relevant_terms(db, document["project_id"])
+        mismatch = len(originals) != len(targets)
+        if mismatch:
+            position = min(len(originals), len(targets)) + 1
+            for index, (left, right) in enumerate(zip(originals, targets), 1):
+                a, b = left["meta"], right["meta"]
+                if a.get("heading") != b.get("heading") or (
+                    document["format"] == "docx" and a["path"] != b["path"]
+                ):
+                    position = index
+                    break
+            warnings.append(
+                f"Os ficheiros têm estruturas diferentes. Segmentos no original · {len(originals)}. Segmentos na tradução · {len(targets)}. "
+                f"A primeira diferença estrutural visível está na posição {position}. "
+                "Confere também os pares anteriores, corrige a divisão dos parágrafos e volta a importar."
             )
-        for a, b in zip(source, target):
-            a["target"] = (
-                b["meta"].get("rich_source", b["source"])
-                if document["format"] == "docx"
-                else b["source"]
+        for index, b in enumerate(targets):
+            meta = b["meta"]
+            b["target"] = meta.get("rich_source", b["source"])
+            meta.update(
+                rich_target=b["target"],
+                target_heading=meta.get("heading", False),
+                pair_index=-1 if mismatch else index,
             )
-            a["status"] = "pending" if editable_block(a) else "protected"
-            if document["format"] == "docx":
-                a["meta"]["rich_target"] = b["meta"].get("rich_source", "")
-    if not any(b["source"].strip() for b in source):
+            if index >= len(originals):
+                b.update(source="", status="protected")
+                meta["unmatched"] = "target"
+                continue
+            original = originals[index]
+            info = original["meta"]
+            b["source"] = original["source"]
+            meta.update(
+                source_path=info["path"],
+                rich_source=info.get("rich_source", original["source"]),
+                heading=info.get("heading", False),
+            )
+            if not mismatch:
+                b["qa"] = qa(
+                    b["source"], b["target"], terms, docx=document["format"] == "docx"
+                )
+                if document["format"] == "docx" and emphasis_changed(
+                    meta["rich_source"], b["target"]
+                ):
+                    b["qa"].append(formatting_warning())
+        for original in originals[len(targets) :]:
+            original.update(id="unmatched-" + original["id"], status="protected")
+            original["meta"]["unmatched"] = "source"
+            target.append(original)
+        source = target
+    if not any(editable_block(b) or b["meta"].get("unmatched") for b in source):
         raise ValueError("O documento não contém texto processável.")
-    status = "needs_confirmation" if warnings else "ready"
+    status = (
+        "needs_confirmation" if warnings or document["mode"] == "review" else "ready"
+    )
     with db:
         db.execute("BEGIN IMMEDIATE")
         if (
@@ -342,7 +373,10 @@ def relevant_terms(db: sqlite3.Connection, project_id: str) -> list[dict]:
         "SELECT source,target,alternatives,mode FROM live_glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)",
         (project_id,),
     )
-    return [dict(row) for row in rows]
+    return [
+        {**dict(row), "alternatives": json.loads(row["alternatives"] or "[]") or []}
+        for row in rows
+    ]
 
 
 def memory_matches(
@@ -357,30 +391,72 @@ def memory_matches(
     return [dict(row) for row in rows]
 
 
-NUMBERS = re.compile(r"\d+(?:[.,]\d+)*")
-URLS = re.compile(r"https?://[^\s<>)]+")
-PLACEHOLDERS = re.compile(
-    r"\{[A-Za-z_][A-Za-z_0-9]*\}|%[sd]|\$\{[A-Za-z_][A-Za-z_0-9]*\}"
-)
+contract = Path(__file__).with_name("quality.json")
+if not contract.is_file():
+    contract = Path(__file__).resolve().parents[1] / "internal/app/quality.json"
+PATTERNS = {
+    key: re.compile(value) for key, value in json.loads(contract.read_text()).items()
+}
+NUMBERS = PATTERNS["number"]
+URLS = PATTERNS["url"]
+PLACEHOLDERS = PATTERNS["placeholder"]
 
 
 def number_tokens(text: str) -> list[str]:
+    text = PLACEHOLDERS.sub(" ", URLS.sub(" ", text))
     tokens = []
     for match in NUMBERS.finditer(text):
-        start, end = match.span()
+        start, end = match.start(2), match.end()
         before, after = text[max(0, start - 1) : start], text[end : end + 1]
-        if not any(char.isalnum() or char == "_" for char in (before, after)):
-            tokens.append(match[0])
+        suffix = match[3] or ""
+        if before.isalnum() or before == "_":
+            continue
+        if after.isalnum() or after == "_":
+            if match.start(3) <= match.end(2):
+                continue
+            suffix = ""
+        tokens.append(
+            match[2].replace("−", "-").replace(",", ".") + (match[1] or "") + suffix
+        )
     return tokens
+
+
+def contains_term(text, term):
+    if not term:
+        return False
+    return (
+        re.search(
+            (r"(?<!\w)" if term[0].isalnum() else "")
+            + re.escape(term)
+            + (r"(?!\w)" if term[-1].isalnum() else ""),
+            text,
+            re.I,
+        )
+        is not None
+    )
 
 
 def qa(
     source: str, target: str, terms: list[dict], *, docx: bool = False
 ) -> list[dict]:
+    warnings = []
     if docx:
+        stack = []
+        for tag in re.findall(r"</?[bi]>", target):
+            if tag[1] != "/":
+                stack.append(tag[1])
+            elif not stack or stack.pop() != tag[2]:
+                stack = ["invalid"]
+                break
+        if stack:
+            warnings.append(
+                {
+                    "type": "structure",
+                    "message": "Corrige as marcas de negrito e itálico.",
+                }
+            )
         target = re.sub(r"</?[bi]>", "", target)
         target = re.sub(r"&(lt|gt|amp);", lambda match: html.unescape(match[0]), target)
-    warnings = []
     if source.strip() and not target.strip():
         warnings.append({"type": "empty", "message": "A tradução está vazia."})
     if not re.search(r"\n\s*\n", source) and re.search(r"\n\s*\n", target):
@@ -394,28 +470,61 @@ def qa(
         ("number", number_tokens(source), number_tokens(target)),
         ("url", URLS.findall(source), URLS.findall(target)),
         ("placeholder", PLACEHOLDERS.findall(source), PLACEHOLDERS.findall(target)),
+        (
+            "identifier",
+            PATTERNS["identifier"].findall(source),
+            PATTERNS["identifier"].findall(target),
+        ),
     ):
-        if sorted(left) != sorted(right):
+        if label != "number":
+            left.sort()
+            right.sort()
+        if left != right:
+            separator = ";" if label == "number" else " "
+            title = {
+                "number": "number",
+                "placeholder": "Variável",
+                "identifier": "Identificador",
+                "url": "Ligação",
+            }[label]
             warnings.append(
                 {
                     "type": label,
-                    "message": f"{label}: original {left}; tradução {right}.",
+                    "severity": "critical" if label == "placeholder" else "major",
+                    "id": label
+                    + ":1:"
+                    + separator.join(left)
+                    + "|"
+                    + separator.join(right),
+                    "message": f"{title}: original [{' '.join(left)}]; tradução [{' '.join(right)}].",
                 }
             )
     for term in terms:
-        if term["source"].casefold() in source.casefold():
-            allowed = [term["target"]] + (
-                json.loads(term["alternatives"] or "[]") or []
+        if not contains_term(source, term["source"]):
+            continue
+        alternatives = term["alternatives"]
+        if isinstance(alternatives, str):
+            alternatives = json.loads(alternatives or "[]")
+        allowed = [term["target"]] + (alternatives or [])
+        forbidden = term["mode"] == "forbidden"
+        if any(contains_term(target, value) for value in allowed) == forbidden:
+            warnings.append(
+                {
+                    "type": "glossary",
+                    "severity": "major"
+                    if term["mode"] in ("mandatory", "preserve", "forbidden")
+                    else "minor",
+                    "id": "glossary:1:"
+                    + term["mode"]
+                    + "|"
+                    + term["source"]
+                    + "|"
+                    + ",".join(allowed),
+                    "message": f"Evita o termo proibido «{term['target']}»."
+                    if forbidden
+                    else f"Verifica o termo «{term['source']}». Esperado {', '.join(allowed)}.",
+                }
             )
-            if not any(
-                value.casefold() in target.casefold() for value in allowed if value
-            ):
-                warnings.append(
-                    {
-                        "type": "glossary",
-                        "message": f"Verifica o termo «{term['source']}»; esperado: {', '.join(allowed)}.",
-                    }
-                )
     return warnings
 
 
@@ -901,6 +1010,7 @@ def save_block(
     current = next((item for item in blocks if item["id"] == original["id"]), None)
     if (
         current is None
+        or current.get("version", 0) != original.get("version", 0)
         or current.get("target", "") != original.get("target", "")
         or current.get("status") != original.get("status")
         or current.get("suggestion") != original.get("suggestion")
@@ -915,12 +1025,9 @@ def save_block(
             )
         return
     if "qa" in patch:
-        dismissed = {
-            (q["type"], q["message"]): q
-            for q in current.get("qa", [])
-            if q.get("dismissed")
-        }
-        patch["qa"] = [dismissed.get((q["type"], q["message"]), q) for q in patch["qa"]]
+        patch["qa"] = keep_decisions(current, patch["qa"])
+    if "target" in patch and patch["target"] != current.get("target", ""):
+        patch["version"] = current.get("version", 0) + 1
     fields = ("target", "status", "suggestion", "qa", "memory")
     before = {key: current.get(key) for key in fields}
     current.update(patch)
@@ -950,7 +1057,7 @@ def save_block(
         )
     db.execute(
         "UPDATE documents SET blocks=? WHERE id=?",
-        (json.dumps(blocks, ensure_ascii=False), document_id),
+        (json.dumps(blocks, ensure_ascii=False, separators=(",", ":")), document_id),
     )
 
 
@@ -961,6 +1068,8 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     project = db.execute(
         "SELECT * FROM projects WHERE id=?", (item["project_id"],)
     ).fetchone()
+    if document["pair_reason"]:
+        raise ValueError("Confirma as línguas antes de iniciar a tarefa.")
     if document["status"] != "ready":
         raise ValueError("Document is not ready")
     options = json.loads(item["options"] or "{}")
@@ -973,11 +1082,26 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             model=item["model"],
         )
     project, terms, blocks = options["project"], options["terms"], options["blocks"]
+    project.update(
+        source_lang=document["source_lang"], target_lang=document["target_lang"]
+    )
     translating = item["kind"] == "translate"
     missing_only = options.get("missing_only", False)
     thinking = options.get("enable_thinking")
     segments = [(i, block) for i, block in enumerate(blocks) if editable_block(block)]
     scoped = list(enumerate(segments, start=1))
+
+    def neighbour(position, step):
+        other = position + step
+        if not 0 <= other < len(segments):
+            return ""
+        left, right = sorted((position, other))
+        meta = segments[right][1].get("meta", {})
+        if meta.get("heading") or meta.get("prefix", "").lstrip().startswith("#"):
+            return ""
+        text = segments[other][1]["source"].strip()
+        return text[-1000:] if step < 0 else text[:1000]
+
     section = options.get("section")
     if section is not None:
         ids = [block["id"] for _, block in segments]
@@ -988,13 +1112,20 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         if first > last:
             raise ValueError("Os limites da secção são inválidos.")
         scoped = scoped[first : last + 1]
-    if not translating and any(not b.get("target", "").strip() for _, (_, b) in scoped):
+
+    def filled(block):
+        text = block.get("target", "")
+        if document["format"] == "docx":
+            text = re.sub(r"</?[bi]>", "", text)
+        return bool(text.strip())
+
+    if not translating and any(not filled(b) for _, (_, b) in scoped):
         raise ValueError("Ainda há segmentos sem tradução na seleção.")
     work = [
         (number, index, block)
         for number, (index, block) in scoped
         if not (
-            block.get("target", "").strip()
+            filled(block)
             and (
                 block.get("status") == "approved"
                 or (translating and (missing_only or block.get("status") == "edited"))
@@ -1059,14 +1190,10 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             "audience": project["audience"],
             "source_language": project["source_lang"],
             "target_language": project["target_lang"],
-            "previous": blocks[index - 1]["source"][-1000:] if index else "",
-            "next": blocks[index + 1]["source"][:1000]
-            if index + 1 < len(blocks)
-            else "",
+            "previous": neighbour(number - 1, -1),
+            "next": neighbour(number - 1, 1),
             "terms": [
-                dict(term)
-                for term in terms
-                if term["source"].casefold() in source.casefold()
+                dict(term) for term in terms if contains_term(source, term["source"])
             ],
         }
         if translating:
@@ -1135,13 +1262,27 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 ) from error
             if suggestion is not None:
                 suggestion["base_target"] = target
+                suggestion["base_version"] = block.get("version", 0)
+                suggestion["qa"] = qa(
+                    source,
+                    suggestion["proposed"],
+                    terms,
+                    docx=document["format"] == "docx",
+                )
             patch = {
                 "suggestion": suggestion,
+                "reviewed_version": block.get("version", 0),
                 "status": "edited"
                 if status == "edited"
                 else ("suggested" if suggestion else "reviewed"),
                 "qa": qa(source, target, terms, docx=document["format"] == "docx"),
             }
+        if not translating and document["format"] == "docx":
+            original = block["meta"]["rich_source"]
+            if emphasis_changed(original, target):
+                patch["qa"].append(formatting_warning())
+            if suggestion and emphasis_changed(original, suggestion["proposed"]):
+                suggestion["qa"].append(formatting_warning())
         # Re-read the block after inference while holding the write transaction.
         # Its text, history and progress must become visible together.
         with db:
@@ -1192,10 +1333,11 @@ def write_paragraph(paragraph: ET.Element, value: str) -> None:
     rich = RichText()
     if "<b>" in value or "<i>" in value:
         rich.feed(value)
+        rich.close()
         if rich.bold or rich.italic:
             raise ValueError("Unbalanced inline formatting")
     else:
-        rich.parts.append((value, False, False))
+        rich.parts.append((decode_text(value), False, False))
     for child in list(paragraph):
         if child.tag == W + "r" and any(
             child.find("w:" + name, NS) is not None for name in ("t", "br", "tab")
@@ -1253,53 +1395,210 @@ def minimal_docx(blocks: list[dict], destination: Path) -> None:
         )
 
 
+def decode_text(value):
+    return re.sub(r"&(lt|gt|amp);", lambda m: html.unescape(m[0]), value)
+
+
+def replace_region(paragraph, start, end, value):
+    fragment = ET.Element(W + "p")
+    write_paragraph(fragment, value)
+    original = paragraph[start:end]
+    # Keep run styles and explicit disabled properties when only words changed.
+    if len(original) == len(fragment):
+        for old, new in zip(original, fragment):
+            old_text = old.findall("w:t", NS)
+            new_text = new.findall("w:t", NS)
+            if (
+                len(old_text) != 1
+                or len(new_text) != 1
+                or len(new) != len(new_text) + int(new.find("w:rPr", NS) is not None)
+            ):
+                break
+
+            def emphasis(run):
+                p = ET.Element(W + "p")
+                p.append(run)
+                return re.findall(r"</?[bi]>", paragraph_content(p)[1])
+
+            if emphasis(old) != emphasis(new):
+                break
+        else:
+            for old, new in zip(original, fragment):
+                node = old.find("w:t", NS)
+                node.text = new.find("w:t", NS).text
+                node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            return
+    # All input runs in this region share the same non-editable properties.
+    if original:
+        properties = original[0].findall("w:rPr/*", NS)
+        for run in fragment:
+            for prop in properties:
+                if prop.tag in (W + "b", W + "i"):
+                    continue
+                rpr = run.find("w:rPr", NS)
+                if rpr is None:
+                    rpr = ET.Element(W + "rPr")
+                    run.insert(0, rpr)
+                rpr.append(prop)
+    paragraph[start:end] = list(fragment)
+
+
 def export_docx(source: Path, blocks: list[dict], destination: Path) -> None:
     with (
         zipfile.ZipFile(source) as original,
         zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as output,
     ):
         root = ET.fromstring(original.read("word/document.xml"))
-        by_path = {block["meta"]["path"]: block for block in blocks}
-        for path, paragraph in paragraphs(root):
-            if path in by_path:
-                write_paragraph(paragraph, by_path[path].get("target", ""))
+        by_path = {}
+        for block in blocks:
+            if editable_block(block) and block.get("target"):
+                by_path.setdefault(block["meta"]["path"], []).append(block)
+        changed = False
+        for path, paragraph, regions in document_regions(root):
+            # Descending order keeps the original offsets valid across edits.
+            for block in reversed(by_path.pop(path, [])):
+                value = block["target"]
+                region = block["meta"].get("region")
+                if region is None:
+                    if value == paragraph_content(paragraph)[1]:
+                        continue
+                    if len(regions) != 1:
+                        raise ValueError(
+                            f"O parágrafo antigo {path} contém elementos protegidos. Confere o original."
+                        )
+                    region = regions[0]
+                if tuple(region) not in regions:
+                    raise ValueError(f"A estrutura do parágrafo {path} mudou.")
+                start, end = region
+                if value == region_content(paragraph, start, end)[1]:
+                    continue
+                replace_region(paragraph, start, end, value)
+                changed = True
+        if by_path:
+            raise ValueError("Não foi possível localizar todos os parágrafos no DOCX.")
         for entry in original.infolist():
             content = (
                 ET.tostring(root, encoding="utf-8", xml_declaration=True)
-                if entry.filename == "word/document.xml"
+                if changed and entry.filename == "word/document.xml"
                 else original.read(entry.filename)
             )
             output.writestr(entry, content)
 
 
-def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
-    if db.execute("SELECT 1 FROM exports WHERE id=?", (item["id"],)).fetchone():
-        return
+def keep_decisions(block, issues):
+    accepted = {
+        q["id"]: q
+        for q in block.get("qa") or []
+        if q.get("id") and q.get("dismissed") and q.get("actor") and q.get("reason")
+    }
+    for issue in issues:
+        if (
+            issue["type"] not in ("empty", "structure", "placeholder", "anchor")
+            and issue.get("id") in accepted
+        ):
+            saved = accepted[issue["id"]]
+            issue.update(
+                {
+                    key: saved.get(key)
+                    for key in ("dismissed", "reason", "actor", "decided_at")
+                }
+            )
+    return issues
+
+
+def delivery_state(db, item, revision, final):
     document = db.execute(
         "SELECT * FROM documents WHERE id=?", (item["document_id"],)
     ).fetchone()
+    if (
+        not document
+        or document["revision"] != revision
+        or document["status"] != "ready"
+    ):
+        raise ValueError("409: O documento mudou. Confirma novamente a exportação.")
+    if final and document["pair_reason"]:
+        raise ValueError("Confirma as línguas do documento.")
     blocks = json.loads(document["blocks"])
-    incomplete = [
-        block
-        for block in blocks
-        if block["source"].strip() and not block.get("target", "").strip()
-    ]
-    if incomplete:
-        raise ValueError(
-            f"Há {len(incomplete)} segmentos sem tradução; termina-os antes de exportar."
+    terms = relevant_terms(db, document["project_id"])
+    summary = dict(
+        delivery="final" if final else "draft",
+        revision=revision,
+        source_lang=document["source_lang"],
+        target_lang=document["target_lang"],
+        total=0,
+        approved=0,
+        reviewed=0,
+        exceptions=[],
+        pending=0,
+        exclusions=json.loads(document["warnings"] or "[]"),
+        created=int(time.time()),
+    )
+    for block in blocks:
+        if not editable_block(block):
+            continue
+        summary["total"] += 1
+        approved = block.get("status") == "approved"
+        summary["approved"] += int(approved)
+        summary["reviewed"] += int(
+            block.get("reviewed_version") == block.get("version", 0)
         )
+        issues = qa(
+            block["source"],
+            block.get("target", ""),
+            terms,
+            docx=document["format"] == "docx",
+        )
+        if document["format"] == "docx" and emphasis_changed(
+            block.get("meta", {}).get("rich_source", ""), block.get("target", "")
+        ):
+            summary["pending"] += 1
+        for issue in keep_decisions(block, issues):
+            if issue["type"] in ("empty", "structure", "anchor"):
+                raise ValueError(issue["message"])
+            if issue.get("dismissed"):
+                summary["exceptions"].append(
+                    dict(
+                        block_id=block["id"],
+                        code=issue["type"],
+                        reason=issue["reason"],
+                        actor=issue["actor"],
+                    )
+                )
+            elif final and issue.get("severity") != "minor":
+                raise ValueError(issue["message"])
+            else:
+                summary["pending"] += 1
+        suggestion = block.get("suggestion") or {}
+        if final and (
+            not approved or suggestion.get("severity") in ("major", "critical")
+        ):
+            raise ValueError(
+                "A versão final exige aprovação humana e resolução dos problemas graves."
+            )
+    return document, blocks, summary
+
+
+def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
+    if db.execute("SELECT 1 FROM exports WHERE id=?", (item["id"],)).fetchone():
+        return
     options = json.loads(item["options"])
+    draft = options.get("delivery", "draft") != "final"
+    revision = options.get("revision")
+    if revision is None:
+        if not draft:
+            raise ValueError("409: Confirma novamente a versão final.")
+        revision = db.execute(
+            "SELECT revision FROM documents WHERE id=?", (item["document_id"],)
+        ).fetchone()[0]
+    document, blocks, _ = delivery_state(db, item, revision, not draft)
     fmt = options.get("format")
     if fmt not in {"docx", "txt", "md"}:
         raise ValueError("Formato de exportação inválido.")
-    lang = db.execute(
-        "SELECT target_lang FROM projects WHERE id=?", (document["project_id"],)
-    ).fetchone()[0]
+    lang = document["target_lang"]
 
     def filename_part(text):
         return re.sub(r"[^\w-]+", "-", text, flags=re.UNICODE).strip("-") or "Documento"
 
-    draft = any(editable_block(b) and b.get("status") != "approved" for b in blocks)
     # Bound Unicode names by bytes to respect filesystem filename limits.
     stem = (
         filename_part(document["name"]).encode("utf-8")[:155].decode("utf-8", "ignore")
@@ -1322,7 +1621,10 @@ def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                     destination,
                 )
             else:
-                minimal_docx(blocks, destination)
+                minimal_docx(
+                    [{"target": line} for line in render_text(blocks).splitlines()],
+                    destination,
+                )
         elif fmt in {"txt", "md"}:
             if document["format"] == "docx":
                 values = []
@@ -1335,26 +1637,33 @@ def export_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                         value = re.sub(r"</?i>", "*", value)
                     else:
                         value = re.sub(r"</?[bi]>", "", value)
-                    values.append(value)
+                    values.append(decode_text(value))
                 rendered = "\n\n".join(values)
             else:
-                rendered = "".join(block.get("target", "") for block in blocks)
+                rendered = render_text(blocks)
             destination.write_text(rendered, encoding="utf-8")
         else:
             raise ValueError("Unsupported export format")
-        saved = db.execute(
-            "INSERT INTO exports(id,document_id,format,path,created) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='running')",
-            (
-                item["id"],
-                document["id"],
-                fmt,
-                str(destination),
-                int(time.time()),
-                item["id"],
-            ),
-        )
-        if not saved.rowcount:
-            raise InterruptedError("Exportação cancelada.")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _, _, summary = delivery_state(db, item, revision, not draft)
+            saved = db.execute(
+                """INSERT INTO exports(id,document_id,format,path,created,source_lang,target_lang,summary)
+                   SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='running')""",
+                (
+                    item["id"],
+                    document["id"],
+                    fmt,
+                    str(destination),
+                    summary["created"],
+                    document["source_lang"],
+                    lang,
+                    json.dumps(summary, ensure_ascii=False),
+                    item["id"],
+                ),
+            )
+            if not saved.rowcount:
+                raise InterruptedError("Exportação cancelada.")
     except Exception:
         destination.unlink(missing_ok=True)
         directory.rmdir()
@@ -1379,7 +1688,15 @@ def claim(db: sqlite3.Connection):
         raise
 
 
+def require_schema(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+        raise RuntimeError(
+            "Esquema incompatível. Inicia primeiro a API da mesma versão."
+        )
+
+
 def run_once(db: sqlite3.Connection) -> bool:
+    require_schema(db)
     item = claim(db)
     if not item:
         return False
@@ -1419,6 +1736,7 @@ def main() -> int:
     while not DB_PATH.exists():
         time.sleep(1)
     db = connect()
+    require_schema(db)
     db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
     once = "--once" in sys.argv
     while True:
