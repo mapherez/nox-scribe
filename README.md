@@ -60,7 +60,9 @@ Os ficheiros DOCX incluem texto do corpo e de tabelas e mantêm estilos de pará
 
 ## Desenvolvimento e verificações
 
-A interface usa [Vite+](https://viteplus.dev/) 1.6.0 para build, testes, formatação, lint e verificação de tipos. Instale as dependências uma vez com `npm ci --prefix web` e, na raiz do projeto, use:
+O [plano de melhoria](Docs/PLANO.md) reúne a sequência de implementação, os critérios de aceitação e as amostras de tradução e revisão.
+
+A interface usa [Vite+](https://viteplus.dev/) 1.6.0 para build, testes, formatação, lint e verificação de tipos. Na raiz do projeto, instale as ferramentas com `npm ci` e as dependências da interface com `npm ci --prefix web`. Os comandos de verificação também se executam na raiz.
 
 ```sh
 npm run format   # formata a interface com Vite+ e o Go com gofmt

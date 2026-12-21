@@ -1,12 +1,11 @@
 .env
-web/node_modules
-web/dist/
 data/
 *.db
 *.db-shm
 *.db-wal
-__pycache__/
-.DS_Store
 
-# Local Node tooling dependencies
 node_modules/
+web/dist/
+__pycache__/
+.ruff_cache/
+.DS_Store
