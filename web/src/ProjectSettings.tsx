@@ -1,24 +1,37 @@
+import type { LeaveGuard } from "./Editor";
+import { LanguageField, RouteLink, useUnsavedChanges } from "./ui";
 import { ProjectMemoryEntries } from "./ProjectMemoryEntries";
 import { DeleteItem } from "./Trash";
 import { useEffect, useState } from "react";
 import { request } from "./api";
-import { languagePattern, type Project, type User, type Named } from "./workspace";
+import { type Navigate, type Project, type User, type Named } from "./workspace";
 export function ProjectSettings({
   project,
   user,
   section,
   refreshProjects,
+  guard,
+  navigate,
   setError,
 }: {
   project: Project;
   user: User;
   section: "resources" | "settings";
+  guard: LeaveGuard;
+  navigate: Navigate;
   refreshProjects: () => Promise<void>;
   setError: (s: string) => void;
 }) {
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState(project);
-  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [issue, setIssue] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [created, setCreated] = useState("");
+  const [reset, setReset] = useState(0);
+  const dirty = (Object.keys(form) as (keyof Project)[]).some(
+    (key) => key !== "has_documents" && form[key] !== project[key],
+  );
+  useUnsavedChanges(guard, user.Owner && dirty, saving);
   const [glossaries, setGlossaries] = useState<Named[]>([]);
   const [memories, setMemories] = useState<Named[]>([]);
   const [attached, setAttached] = useState<{ glossaries: string[]; memories: string[] }>({
@@ -33,14 +46,7 @@ export function ProjectSettings({
     const onError = (err: Error) => {
       if (live) setError(err.message);
     };
-    if (section === "settings") {
-      if (user.Owner)
-        request<string[]>("/api/models")
-          .then((list) => {
-            if (live) setAvailableModels(list);
-          })
-          .catch(onError);
-    } else {
+    if (section === "resources") {
       Promise.all([
         request<typeof attached & { names: { glossaries: Named[]; memories: Named[] } }>(
           "/api/projects/" + project.id + "/resources",
@@ -70,20 +76,27 @@ export function ProjectSettings({
     (project.source_lang !== form.source_lang || project.target_lang !== form.target_lang);
   const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || !dirty || !user.Owner) return;
+    setSaving(true);
+    setNotice("");
+    setIssue("");
+    setCreated("");
     try {
       if (newPair) {
-        await request("/api/projects", "POST", {
+        const next = await request<Project>("/api/projects", "POST", {
           ...form,
           name: form.name + " · " + form.source_lang + " → " + form.target_lang,
         });
         setForm(project);
+        setReset((n) => n + 1);
+        setCreated(next.id);
       } else await request(`/api/projects/${project.id}`, "PATCH", form);
       await refreshProjects();
-      setNotice(
-        newPair ? "Novo projeto criado. Podes abri-lo na lista de projetos." : "Perfil guardado.",
-      );
+      setNotice(newPair ? "Novo projeto criado." : "Perfil guardado.");
     } catch (err) {
-      setError((err as Error).message);
+      setIssue((err as Error).message);
+    } finally {
+      setSaving(false);
     }
   };
   const toggle = async (kind: "glossaries" | "memories", id: string) => {
@@ -97,10 +110,22 @@ export function ProjectSettings({
   };
   return (
     <>
-      {notice && <p role="status">{notice}</p>}
       {section === "resources" ? (
         <section className="panel settings">
-          <h2>Recursos do projeto</h2> <h3>Glossários</h3>
+          <h2>Recursos do projeto</h2>
+          {user.Owner && (
+            <p className="muted">
+              Marca os recursos que queres usar neste projeto. As alterações são guardadas de
+              imediato.
+            </p>
+          )}
+          <h3>Glossários</h3>
+          {user.Owner && (
+            <RouteLink className="text-action" navigate={navigate} page="glossaries">
+              Gerir glossários
+            </RouteLink>
+          )}
+          {!glossaries.length && <p className="empty">Sem glossários disponíveis.</p>}
           {glossaries.map((g) => (
             <label className="check" key={g.id}>
               <input
@@ -113,6 +138,12 @@ export function ProjectSettings({
             </label>
           ))}
           <h3>Memórias</h3>
+          {user.Owner && (
+            <RouteLink className="text-action" navigate={navigate} page="memories">
+              Gerir memórias
+            </RouteLink>
+          )}
+          {!memories.length && !localMemory && <p className="empty">Sem memórias disponíveis.</p>}
           {memories.map((m) => (
             <label className="check" key={m.id}>
               <input
@@ -145,11 +176,21 @@ export function ProjectSettings({
         <div className="profile-form">
           <section className="panel">
             <h2>Perfil de tradução</h2>
-            <form className="stack" onSubmit={saveProfile}>
+            <form
+              key={reset}
+              className="stack"
+              onSubmit={saveProfile}
+              onChange={() => {
+                setIssue("");
+                setNotice("");
+                setCreated("");
+              }}
+            >
               <label>
                 Nome
                 <input
                   disabled={!user.Owner}
+                  required
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                 />
@@ -169,28 +210,20 @@ export function ProjectSettings({
                 </select>
               </label>
               <div className="grid two compact">
-                <label>
-                  Origem
-                  <input
-                    disabled={!user.Owner}
-                    pattern={languagePattern}
-                    required
-                    title="Por exemplo, en ou pt-PT"
-                    value={form.source_lang}
-                    onChange={(e) => setForm({ ...form, source_lang: e.target.value })}
-                  />
-                </label>
-                <label>
-                  Destino
-                  <input
-                    disabled={!user.Owner}
-                    pattern={languagePattern}
-                    required
-                    title="Por exemplo, en ou pt-PT"
-                    value={form.target_lang}
-                    onChange={(e) => setForm({ ...form, target_lang: e.target.value })}
-                  />
-                </label>
+                <LanguageField
+                  label="Origem"
+                  name="source_lang"
+                  initial={form.source_lang}
+                  disabled={!user.Owner}
+                  onChange={(source_lang) => setForm({ ...form, source_lang })}
+                />
+                <LanguageField
+                  label="Destino"
+                  name="target_lang"
+                  initial={form.target_lang}
+                  disabled={!user.Owner}
+                  onChange={(target_lang) => setForm({ ...form, target_lang })}
+                />
               </div>
               <label>
                 Contexto e instruções
@@ -234,31 +267,6 @@ export function ProjectSettings({
                   onChange={(e) => setForm({ ...form, spelling: e.target.value })}
                 />
               </label>
-              <label>
-                Modelo de revisão (opcional)
-                <input
-                  disabled={!user.Owner}
-                  value={form.review_model || ""}
-                  list="project-models"
-                  onChange={(e) => setForm({ ...form, review_model: e.target.value })}
-                  placeholder="Herdar o modelo principal"
-                />
-              </label>
-              <label>
-                Modelo (opcional)
-                <input
-                  disabled={!user.Owner}
-                  value={form.model}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
-                  placeholder="ID no oMLX"
-                  list="project-models"
-                />
-                <datalist id="project-models">
-                  {availableModels.map((id) => (
-                    <option key={id} value={id} />
-                  ))}
-                </datalist>
-              </label>
               {newPair && (
                 <p>
                   Este projeto já tem documentos. O novo projeto recebe o perfil e as línguas
@@ -266,9 +274,38 @@ export function ProjectSettings({
                 </p>
               )}
               {user.Owner && (
-                <button className="button">
-                  {newPair ? "Criar projeto para estas línguas" : "Guardar perfil"}
-                </button>
+                <div className="actions">
+                  <button className="button primary" disabled={saving || !dirty}>
+                    {saving
+                      ? "A guardar…"
+                      : newPair
+                        ? "Criar projeto para estas línguas"
+                        : "Guardar perfil"}
+                  </button>
+                  {dirty && (
+                    <button
+                      className="button"
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setForm(project);
+                        setReset((n) => n + 1);
+                        setNotice("");
+                        setIssue("");
+                        setCreated("");
+                      }}
+                    >
+                      Descartar alterações
+                    </button>
+                  )}
+                  {!dirty && notice && <p role="status">{notice}</p>}
+                  {issue && <p role="alert">{issue}</p>}
+                  {created && (
+                    <RouteLink className="text-action" navigate={navigate} project={created}>
+                      Abrir novo projeto
+                    </RouteLink>
+                  )}
+                </div>
               )}
             </form>
           </section>

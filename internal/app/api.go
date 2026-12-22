@@ -16,7 +16,6 @@ import (
 )
 
 type project struct {
-	ReviewModel  string `json:"review_model,omitempty"`
 	Address      string `json:"address"`
 	Spelling     string `json:"spelling"`
 	HasDocuments bool   `json:"has_documents,omitempty"`
@@ -28,7 +27,6 @@ type project struct {
 	Audience     string `json:"audience"`
 	SourceLang   string `json:"source_lang"`
 	TargetLang   string `json:"target_lang"`
-	Model        string `json:"model"`
 	Role         string `json:"role,omitempty"`
 }
 type block struct {
@@ -90,17 +88,15 @@ type job struct {
 }
 
 type jobOptions struct {
-	Pipeline       bool             `json:"pipeline,omitempty"`
-	ReviewModel    string           `json:"review_model,omitempty"`
-	ReviewThinking *bool            `json:"review_thinking,omitempty"`
-	Sample         bool             `json:"sample,omitempty"`
-	Selection      []string         `json:"selection,omitempty"`
-	Delivery       string           `json:"delivery,omitempty"`
-	Revision       int64            `json:"revision,omitempty"`
-	Format         string           `json:"format,omitempty"`
-	MissingOnly    bool             `json:"missing_only"`
-	Section        *documentSection `json:"section,omitempty"`
-	Thinking       *bool            `json:"enable_thinking,omitempty"`
+	Pipeline    bool             `json:"pipeline,omitempty"`
+	Sample      bool             `json:"sample,omitempty"`
+	Selection   []string         `json:"selection,omitempty"`
+	Delivery    string           `json:"delivery,omitempty"`
+	Revision    int64            `json:"revision,omitempty"`
+	Format      string           `json:"format,omitempty"`
+	MissingOnly bool             `json:"missing_only"`
+	Section     *documentSection `json:"section,omitempty"`
+	Thinking    *bool            `json:"enable_thinking,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -174,6 +170,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /api/settings", s.protected(s.getWorkspaceSettings))
 	m.HandleFunc("PATCH /api/settings", s.protected(s.setWorkspaceSettings))
 	m.HandleFunc("POST /api/models/test", s.protected(s.testModel))
+	m.HandleFunc("POST /api/models", s.protected(s.listModels))
 	m.HandleFunc("GET /api/models", s.protected(s.listModels))
 	m.HandleFunc("POST /api/logout", s.protected(s.logout))
 	m.HandleFunc("GET /api/projects", s.protected(s.listProjects))
@@ -226,10 +223,10 @@ func (s *server) routes() http.Handler {
 }
 
 func (s *server) listProjects(w http.ResponseWriter, r *http.Request, p principal) {
-	query := `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?)) ORDER BY created DESC`
+	query := `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,address,spelling,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?)) ORDER BY created DESC`
 	args := []any{p.Subject, p.Email}
 	if p.Owner {
-		query = `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects ORDER BY created DESC`
+		query = `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,address,spelling,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects ORDER BY created DESC`
 		args = nil
 	}
 	rows, err := s.db.Query(query, args...)
@@ -240,7 +237,7 @@ func (s *server) listProjects(w http.ResponseWriter, r *http.Request, p principa
 	out := []project{}
 	for rows.Next() {
 		var x project
-		if err = rows.Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model, &x.Address, &x.Spelling, &x.ReviewModel, &x.HasDocuments); err != nil {
+		if err = rows.Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Address, &x.Spelling, &x.HasDocuments); err != nil {
 			rows.Close()
 			dbError(w, err)
 			return
@@ -276,7 +273,7 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, p princip
 		return
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO projects(id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, x.ID, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Model, x.Address, x.Spelling, x.ReviewModel, now)
+	_, err = tx.Exec(`INSERT INTO projects(id,name,kind,context,tone,audience,source_lang,target_lang,address,spelling,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, x.ID, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Address, x.Spelling, now)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -308,7 +305,7 @@ func (s *server) getProject(w http.ResponseWriter, r *http.Request, p principal)
 		return
 	}
 	var x project
-	err := s.db.QueryRow(`SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id=?`, id).Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model, &x.Address, &x.Spelling, &x.ReviewModel, &x.HasDocuments)
+	err := s.db.QueryRow(`SELECT id,name,kind,context,tone,audience,source_lang,target_lang,address,spelling,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id=?`, id).Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Address, &x.Spelling, &x.HasDocuments)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -334,7 +331,7 @@ func (s *server) updateProject(w http.ResponseWriter, r *http.Request, p princip
 		writeError(w, 400, "invalid project fields")
 		return
 	}
-	result, err := s.db.Exec(`UPDATE projects SET name=?,kind=?,context=?,tone=?,audience=?,source_lang=?,target_lang=?,model=?,address=?,spelling=?,review_model=? WHERE id=? AND ((source_lang=? AND target_lang=?) OR NOT EXISTS(SELECT 1 FROM documents WHERE project_id=?))`, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Model, x.Address, x.Spelling, x.ReviewModel, id, x.SourceLang, x.TargetLang, id)
+	result, err := s.db.Exec(`UPDATE projects SET name=?,kind=?,context=?,tone=?,audience=?,source_lang=?,target_lang=?,address=?,spelling=? WHERE id=? AND ((source_lang=? AND target_lang=?) OR NOT EXISTS(SELECT 1 FROM documents WHERE project_id=?))`, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Address, x.Spelling, id, x.SourceLang, x.TargetLang, id)
 	if err == nil {
 		if n, _ := result.RowsAffected(); n == 0 {
 			writeError(w, 409, "Este projeto já tem documentos. Cria outro projeto para mudar as línguas.")
@@ -592,22 +589,11 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 		target = ""
 	}
 	start := r.FormValue("start") == "true"
-	var model, reviewModel string
-	pipeline := mode == "translation" && r.FormValue("pipeline") == "true"
+	var model string
+	options := jobOptions{MissingOnly: true, Pipeline: mode == "translation" && r.FormValue("pipeline") == "true", Sample: r.FormValue("sample") == "true"}
 	if start {
-		model, err = s.modelFor(projectID, mode == "review")
-		if err == nil && pipeline {
-			reviewModel, err = s.modelFor(projectID, true)
-			if val := strings.TrimSpace(r.FormValue("review_model")); val != "" {
-				reviewModel = val
-			}
-		}
-		if err != nil {
-			dbError(w, err)
-			return
-		}
+		model = s.configureJob(w, mode == "review", &options)
 		if model == "" {
-			writeError(w, 400, "Escolhe um modelo nas definições do projeto ou usa «Só importar».")
 			return
 		}
 	}
@@ -633,19 +619,6 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 		kind := "translate"
 		if mode == "review" {
 			kind = "review"
-		}
-		options := jobOptions{MissingOnly: true, Pipeline: pipeline, ReviewModel: reviewModel, Sample: r.FormValue("sample") == "true"}
-		if pipeline && r.FormValue("review_thinking") != "" {
-			v := r.FormValue("review_thinking") == "true"
-			options.ReviewThinking = &v
-		}
-		if value := r.FormValue("enable_thinking"); value != "" {
-			if !inSet(value, "true", "false") {
-				writeError(w, 400, "Opção de thinking inválida.")
-				return
-			}
-			enabled := value == "true"
-			options.Thinking = &enabled
 		}
 		rawOptions, _ := json.Marshal(options)
 		_, err = tx.Exec("INSERT INTO jobs(id,project_id,document_id,kind,status,model,options,created,updated) VALUES(?,?,?,?,'waiting_import',?,?,?,?)", randomHex(16), projectID, id, kind, model, string(rawOptions), now, now)
@@ -1118,21 +1091,17 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	var input struct {
-		ReviewModel    string `json:"review_model"`
-		ReviewThinking *bool  `json:"review_thinking"`
-		Sample         bool   `json:"sample"`
-		Kind           string `json:"kind"`
-		Delivery       string `json:"delivery"`
-		Revision       *int64 `json:"revision"`
-		Model          string `json:"model"`
-		Format         string `json:"format"`
-		MissingOnly    bool   `json:"missing_only"`
-		SectionID      string `json:"section_id"`
-		Range          *struct {
+		Sample      bool   `json:"sample"`
+		Kind        string `json:"kind"`
+		Delivery    string `json:"delivery"`
+		Revision    *int64 `json:"revision"`
+		Format      string `json:"format"`
+		MissingOnly bool   `json:"missing_only"`
+		SectionID   string `json:"section_id"`
+		Range       *struct {
 			FirstID string `json:"first_id"`
 			LastID  string `json:"last_id"`
 		} `json:"range"`
-		Thinking *bool `json:"enable_thinking"`
 	}
 	if decode(r, &input) != nil || !inSet(input.Kind, "translate", "translate_review", "review", "export") {
 		writeError(w, 400, "invalid job kind")
@@ -1157,21 +1126,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "Este documento foi importado para revisão.")
 		return
 	}
-	options := jobOptions{Format: input.Format, MissingOnly: input.MissingOnly, Thinking: input.Thinking, Sample: input.Sample, Pipeline: pipeline}
-	if pipeline {
-		options.ReviewModel = strings.TrimSpace(input.ReviewModel)
-		options.ReviewThinking = input.ReviewThinking
-		if options.ReviewModel == "" {
-			options.ReviewModel, err = s.modelFor(projectID, true)
-			if err != nil {
-				dbError(w, err)
-				return
-			}
-			if options.ReviewModel == "" {
-				options.ReviewModel = input.Model
-			}
-		}
-	}
+	options := jobOptions{Format: input.Format, MissingOnly: input.MissingOnly, Sample: input.Sample, Pipeline: pipeline}
 	if pairReason != "" && (input.Kind != "export" || input.Delivery == "final") {
 		conflict(w, []blocker{{"languages", "", "confirm", pairReason + " Confirma as línguas."}})
 		return
@@ -1195,7 +1150,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "Escolhe uma secção ou um intervalo.")
 		return
 	}
-	if input.Kind == "export" && (input.SectionID != "" || input.Range != nil || input.Thinking != nil) {
+	if input.Kind == "export" && (input.SectionID != "" || input.Range != nil) {
 		writeError(w, 400, "A exportação abrange o documento inteiro.")
 		return
 	}
@@ -1256,7 +1211,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		}
 		if pipeline && progress.Translated == progress.Total {
 			input.Kind = "review"
-			input.Model, options.Thinking = options.ReviewModel, options.ReviewThinking
+
 			options.Pipeline = false
 		}
 		if missing := progress.Total - progress.Translated; input.Kind != "translate" && missing > 0 {
@@ -1289,16 +1244,12 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 400, "invalid export format")
 		return
 	}
-	if input.Kind != "export" && input.Model == "" {
-		input.Model, err = s.modelFor(projectID, input.Kind == "review")
-		if err != nil {
-			dbError(w, err)
+	var model string
+	if input.Kind != "export" {
+		model = s.configureJob(w, input.Kind == "review", &options)
+		if model == "" {
 			return
 		}
-	}
-	if input.Kind != "export" && input.Model == "" {
-		writeError(w, 400, "Escolhe um modelo nas opções da tarefa ou nas definições do projeto.")
-		return
 	}
 	rawOptions, _ := json.Marshal(options)
 	jobID := randomHex(16)
@@ -1306,7 +1257,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 	// Do not queue the same operation twice from different sessions.
 	result, err := s.db.Exec(`INSERT INTO jobs(id,project_id,document_id,kind,model,options,total,created,updated)
 	  SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM live_documents WHERE id=? AND revision=?) AND NOT EXISTS (SELECT 1 FROM jobs WHERE document_id=? AND status IN ('queued','running','waiting_import','paused') AND (kind=? OR (? AND kind IN ('translate','review')) OR (? AND (json_extract(options,'$.pipeline')=1 OR json_extract(options,'$.parent_job') IS NOT NULL))))`,
-		jobID, projectID, id, input.Kind, input.Model, string(rawOptions), total, now, now, id, revision, id, input.Kind, pipeline, input.Kind != "export")
+		jobID, projectID, id, input.Kind, model, string(rawOptions), total, now, now, id, revision, id, input.Kind, pipeline, input.Kind != "export")
 	if err != nil {
 		dbError(w, err)
 		return
@@ -1359,6 +1310,23 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	if err := rows.Err(); err != nil {
 		dbError(w, err)
 		return
+	}
+	// Waiting jobs will use the current selection on the next worker attempt.
+	var current *modelSettings
+	for i := range out {
+		j := &out[i]
+		if !inSet(j.Status, "queued", "waiting_import") || !inSet(j.Kind, "translate", "review") {
+			continue
+		}
+		if current == nil {
+			c, err := s.modelSettings()
+			if err != nil {
+				dbError(w, err)
+				return
+			}
+			current = &c
+		}
+		j.Model, j.Thinking = current.selection(j.Kind == "review")
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, 200, out)

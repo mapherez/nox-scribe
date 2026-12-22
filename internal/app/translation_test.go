@@ -10,18 +10,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestTranslationFromUploadToExport(t *testing.T) {
 	const translated = "Olá, {name}!"
+	var unavailable atomic.Bool
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "Bearer fixture-key" {
+			if unavailable.Load() {
+				w.Write([]byte(`{"data":[{"id":"unwanted"}]}`))
+				return
+			}
+			w.Write([]byte(`{"data":[{"id":"unwanted"},{"id":"fixture-model"}]}`))
+			return
+		}
 		var payload struct {
 			Model    string
 			Messages []struct{ Role, Content string }
 		}
-		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" ||
+		if unavailable.Load() || r.Method != "POST" || r.URL.Path != "/v1/chat/completions" ||
 			r.Header.Get("Authorization") != "Bearer fixture-key" ||
 			json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Model != "fixture-model" ||
 			len(payload.Messages) != 2 || !strings.Contains(payload.Messages[1].Content, "Hello, {name}!") {
@@ -54,7 +64,7 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 		return w
 	}
 	var project project
-	profile := `{"name":"Sample","kind":"general","source_lang":"en","target_lang":"pt-PT","model":"fixture-model"}`
+	profile := `{"name":"Sample","kind":"general","source_lang":"en","target_lang":"pt-PT","model":"old-project"}`
 	w := call(s.createProject, httptest.NewRequest("POST", "/api/projects", strings.NewReader(profile)), 201)
 	if err := json.Unmarshal(w.Body.Bytes(), &project); err != nil {
 		t.Fatal(err)
@@ -87,18 +97,32 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 		return r
 	}
 	t.Setenv("NOX_SCRIBE_DATA_DIR", dir)
-	t.Setenv("OMLX_BASE_URL", fixture.URL+"/v1")
-	t.Setenv("OMLX_API_KEY", "fixture-key")
+	t.Setenv("OMLX_BASE_URL", "http://127.0.0.1:1/v1")
+	t.Setenv("OMLX_API_KEY", "wrong")
+	call(s.setWorkspaceSettings, httptest.NewRequest("PATCH", "/api/settings", strings.NewReader(`{"base_url":"`+fixture.URL+`","api_key":"fixture-key","model":"fixture-model"}`)), 204)
 	runWorker := func() { runWorkerOnce(t) }
 	runWorker()
 	approve := documentRequest("PATCH", "/blocks/b0", `{"action":"approve","target":""}`)
 	approve.SetPathValue("block", "b0")
 	call(s.updateBlock, approve, 400)
-	call(s.createJob, documentRequest("POST", "/jobs", `{"kind":"translate","model":""}`), 201)
+	call(s.createJob, documentRequest("POST", "/jobs", `{"kind":"translate","model":"old-task"}`), 201)
+	if _, err = db.Exec("UPDATE jobs SET model='old-queue' WHERE kind='translate'"); err != nil {
+		t.Fatal(err)
+	}
+	unavailable.Store(true)
+	runWorker()
+	var jobID, status, message string
+	if err = db.QueryRow("SELECT id,status,error FROM jobs WHERE kind='translate'").Scan(&jobID, &status, &message); err != nil || status != "failed" || !strings.Contains(message, "indisponível") {
+		t.Fatal(status, message, err)
+	}
+	unavailable.Store(false)
+	resume := httptest.NewRequest("POST", "/api/jobs/"+jobID+"/resume", nil)
+	resume.SetPathValue("job", jobID)
+	call(s.resumeJob, resume, 204)
 	runWorker()
 	w = call(s.listJobs, documentRequest("GET", "/jobs", ""), 200)
 	var jobs []job
-	if err := json.Unmarshal(w.Body.Bytes(), &jobs); err != nil || len(jobs) == 0 || jobs[0].Kind != "translate" || jobs[0].Status != "done" {
+	if err := json.Unmarshal(w.Body.Bytes(), &jobs); err != nil || len(jobs) == 0 || jobs[0].Kind != "translate" || jobs[0].Status != "done" || jobs[0].Model != "fixture-model" {
 		t.Fatalf("translation job: %s", w.Body.String())
 	}
 	w = call(s.getDocument, documentRequest("GET", "", ""), 200)

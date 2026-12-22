@@ -45,6 +45,7 @@ def measure(count):
             return result
 
         with (
+            patch.object(worker.LocalModel, "check_available"),
             patch.object(worker.json, "dumps", measured),
             patch.object(
                 worker, "chat", lambda *_args, **_kw: "A porta azul está fechada."

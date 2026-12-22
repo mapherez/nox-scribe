@@ -1,81 +1,22 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon, Meter } from "./ui";
-import type { Job, Thinking } from "./workspace";
-
-export function ThinkingSelect({
-  value,
-  onChange,
-}: {
-  value: Thinking;
-  onChange: (value: Thinking) => void;
-}) {
-  const help = useId();
-  return (
-    <div className="task-choice">
-      <label htmlFor={help + "-select"}>Thinking</label>
-      <select
-        id={help + "-select"}
-        value={value}
-        aria-describedby={help}
-        onChange={(e) => onChange(e.target.value as Thinking)}
-      >
-        <option value="default">Predefinição do modelo</option>
-        <option value="on">Ativado</option>
-        <option value="off">Desativado</option>
-      </select>
-      <small id={help} className="muted">
-        Nos modelos compatíveis, pode melhorar a revisão e aumentar o tempo de resposta.
-      </small>
-    </div>
-  );
-}
+import type { Job } from "./workspace";
 
 export function PipelineOptions({
-  model,
-  reviewModel,
-  reviewThinking,
   sample,
   change,
   summary,
 }: {
-  model: string;
-  reviewModel: string;
-  reviewThinking: Thinking;
   sample: boolean;
   summary: string;
-  change: (v: { reviewModel?: string; reviewThinking?: Thinking; sample?: boolean }) => void;
+  change: (sample: boolean) => void;
 }) {
   return (
     <div className="stack">
-      <small>
-        {summary} · Tradução com {model || "o modelo predefinido"}
-      </small>
+      <small>{summary}</small>
       <label>
-        Modelo de revisão
-        <input
-          value={reviewModel}
-          placeholder="Predefinição do projeto"
-          onChange={(e) => change({ reviewModel: e.target.value })}
-        />
-      </label>
-      <label>
-        Raciocínio na revisão
-        <select
-          value={reviewThinking}
-          onChange={(e) => change({ reviewThinking: e.target.value as Thinking })}
-        >
-          <option value="default">Predefinição do modelo</option>
-          <option value="on">Ativado</option>
-          <option value="off">Desativado</option>
-        </select>
-      </label>
-      <label>
-        <input
-          type="checkbox"
-          checked={sample}
-          onChange={(e) => change({ sample: e.target.checked })}
-        />{" "}
-        Parar para avaliar após os primeiros cinco segmentos da primeira fase
+        <input type="checkbox" checked={sample} onChange={(e) => change(e.target.checked)} /> Parar
+        para avaliar após os primeiros cinco segmentos da primeira fase
       </label>
     </div>
   );
@@ -91,6 +32,7 @@ const outcomes: Record<string, string> = {
   stale: "Desatualizados",
   failed: "Falhados",
   undone: "Anulados",
+  skipped: "Ignorados",
 };
 
 function duration(seconds: number) {
@@ -182,23 +124,35 @@ export function JobProgress({
           </span>
         )}
         {job.parent_job && <span>Revisão após tradução</span>}
-        {Object.entries(job.results || {}).map(([key, n]) => (
-          <span key={key}>
-            {outcomes[key] || key} · {n}
-          </span>
-        ))}
+        {Object.entries(job.results || {})
+          .filter(([, n]) => n > 0)
+          .map(([key, n]) => (
+            <span key={key}>
+              {outcomes[key] || key} · {n}
+            </span>
+          ))}
         {ai && job.total > job.progress && <span>Por processar · {job.total - job.progress}</span>}
         {!!remaining && <span>Cerca de {duration(remaining)} para terminar</span>}
       </div>
       {active && job.total > 0 && <Meter value={job.progress} total={job.total} label={label} />}
+      {active && job.kind === "translate" && job.preview && (
+        <div className="job-preview">
+          <small>Tradução em curso · pré-visualização</small>
+          <p
+            dir="auto"
+            ref={previewElement}
+            tabIndex={0}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 3;
+            }}
+          >
+            {job.preview}
+          </p>
+        </div>
+      )}
       {ai && (active || !!job.completed_seconds || job.enable_thinking != null) && (
-        <details
-          className="job-more"
-          onToggle={(e) => {
-            const el = previewElement.current;
-            if (e.currentTarget.open && el && following.current) el.scrollTop = el.scrollHeight;
-          }}
-        >
+        <details className="job-more">
           <summary>
             <Icon name="chevron" /> Detalhes da tarefa
           </summary>
@@ -223,25 +177,9 @@ export function JobProgress({
               </span>
             )}
             {job.enable_thinking != null && (
-              <span>Thinking pedido · {job.enable_thinking ? "Ativado" : "Desativado"}</span>
+              <span>Raciocínio · {job.enable_thinking ? "Ativado" : "Desativado"}</span>
             )}
           </div>
-          {active && job.kind === "translate" && job.preview && (
-            <div className="job-preview">
-              <small>Tradução em curso · pré-visualização</small>
-              <p
-                dir="auto"
-                ref={previewElement}
-                tabIndex={0}
-                onScroll={(e) => {
-                  const el = e.currentTarget;
-                  following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 3;
-                }}
-              >
-                {job.preview}
-              </p>
-            </div>
-          )}
         </details>
       )}
     </section>

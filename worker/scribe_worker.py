@@ -15,13 +15,20 @@ import re
 import sqlite3
 import sys
 import time
-from omlx import Activity, CompletionLimitError, ContextLimitError, chat
+from omlx import (
+    LocalModel,
+    job_settings,
+    Activity,
+    CompletionLimitError,
+    ContextLimitError,
+    chat,
+)
 import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
 from prompt_context import References, guidance as prompt_guidance, budget
-from text_layout import text_blocks, render_text
+from text_layout import text_blocks, render_text, WRAP
 from xml.etree import ElementTree as ET
 
 DATA_DIR = Path(os.getenv("NOX_SCRIBE_DATA_DIR", "/data"))
@@ -230,8 +237,21 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
             )
             is not None
         )
+
+        def label(nodes):
+            return "".join(
+                (t.text or "")
+                for node in nodes
+                if node.tag == W + "hyperlink"
+                for t in node.iter(W + "t")
+            )
+
         for number, (start, end) in enumerate(regions or [(0, 0)]):
             plain, rich = region_content(paragraph, start, end)
+            # Keep visible labels as read-only context. Never include field instructions.
+            prior = regions[number - 1][1] if number else 0
+            before = label(paragraph[prior:start])
+            after = label(paragraph[end:]) if number + 1 == len(regions) else ""
             blocks.append(
                 {
                     "id": f"b{len(blocks)}",
@@ -242,6 +262,8 @@ def docx_blocks(path: Path) -> tuple[list[dict], list[str]]:
                         "kind": "docx",
                         "path": path_id,
                         "region": [start, end],
+                        **({"before": before} if before else {}),
+                        **({"after": after} if after else {}),
                         "rich_source": rich,
                         "heading": is_heading and number == 0,
                     },
@@ -316,6 +338,7 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             b["source"] = original["source"]
             meta.update(
                 source_path=info["path"],
+                source_before=info.get("before", ""),
                 rich_source=info.get("rich_source", original["source"]),
                 heading=info.get("heading", False),
             )
@@ -583,7 +606,16 @@ def split_passage(text: str, rich_text: bool) -> tuple[str, str, str] | None:
         return (not sentence or distance > middle / 2, distance)
 
     breaks = re.finditer(r"(?<=[.!?。！？])\s+(?=\S)|(?<=[。！？])(?=\S)", text)
-    boundary = min(breaks, key=rank, default=None)
+
+    def safe(match):
+        if text[match.start() - 1] != ".":
+            return True
+        preceding = text[max(0, match.start() - 12) : match.start()]
+        return not re.search(
+            r"(?i)\b(?:[a-z]|mr|ms|mrs|dr|prof|sr|sra|dra|st|vs|etc)\.$", preceding
+        )
+
+    boundary = min(filter(safe, breaks), key=rank, default=None)
     if boundary is None:
         return None
     left, right = text[: boundary.start()], text[boundary.end() :]
@@ -627,7 +659,7 @@ def translation_content(content: str, source: str) -> str:
 
 
 def translate_text(
-    model: str,
+    model: LocalModel,
     context: dict,
     text: str,
     *,
@@ -642,45 +674,122 @@ def translate_text(
         "Preserve facts, negation, modality, conditions, ambiguities, names and markup. "
         f"Translate the text field from {context['source_language']} to "
         f"{context['target_language']}. Use the context only as reference. "
+        "Write idiomatic, fluent prose in the exact target locale. Translate the meaning as a whole, not word by word. "
         "Return only the translated text, without commentary or a JSON wrapper. "
         "Preserve paragraph boundaries, numbers, URLs, placeholders and inline <b>/<i> tags."
     )
 
     def translate(part, reference):
-        if cancelled():
-            raise InterruptedError("Tarefa cancelada.")
-        prompt = json.dumps({"context": reference, "text": part}, ensure_ascii=False)
-        try:
-            return translation_content(
-                chat(model, system, prompt, thinking=thinking, activity=activity), part
-            )
-        except CompletionLimitError:
-            if reference.get("memory"):
-                return translate(
-                    part, {**reference, "memory": reference["memory"][:-1]}
-                )
-            if reference.get("previous") or reference.get("next"):
-                return translate(
+        current = dict(reference)
+        while True:
+            if cancelled():
+                raise InterruptedError("Tarefa cancelada.")
+            prompt = json.dumps({"context": current, "text": part}, ensure_ascii=False)
+            try:
+                return translation_content(
+                    chat(model, system, prompt, thinking=thinking, activity=activity),
                     part,
-                    {
-                        **reference,
-                        "previous": "",
-                        "next": "",
-                        "approved": {},
-                        "table": {},
-                    },
                 )
-            split = split_passage(part, rich_text)
-            if split is None:
+            except CompletionLimitError as error:
+                split = split_passage(part, rich_text)
+                # A cut-off answer needs a shorter translation. An oversized
+                # input can often be fixed by trimming distant references alone.
+                if split and not isinstance(error, ContextLimitError):
+                    break
+                if current.get("memory"):
+                    current["memory"] = current["memory"][:-1]
+                    continue
+                distant = ("earlier", "later", "table", "approved")
+                if any(current.get(key) for key in distant):
+                    for key in distant:
+                        current.pop(key, None)
+                    continue
+                if any(len(current.get(key, "")) > 320 for key in ("previous", "next")):
+                    current["previous"] = current.get("previous", "")[-320:]
+                    current["next"] = current.get("next", "")[:320]
+                    continue
+                if split:
+                    break
+                if current.get("previous") or current.get("next"):
+                    current.pop("previous", None)
+                    current.pop("next", None)
+                    continue
                 raise
+
         left, separator, right = split
+
+        # The halves have a new boundary. Keep the outer neighbours and
+        # only the approved pairs that still correspond to them.
+        def half(key, sibling, outside):
+            result = {**current, key: sibling}
+            result.pop("earlier" if key == "previous" else "later", None)
+            if "approved" in result:
+                result["approved"] = {
+                    k: v for k, v in result["approved"].items() if k == outside
+                }
+            return result
+
         return (
-            translate(left, reference).rstrip()
+            translate(left, half("next", right[:800], "previous")).rstrip()
             + separator
-            + translate(right, reference).lstrip()
+            + translate(right, half("previous", left[-800:], "next")).lstrip()
         )
 
     return translate(text, budget(context, [text], thinking))
+
+
+def translate_spans(model, context, text, spans, thinking, activity, cancelled):
+    """Translate a formatted passage jointly, retaining stable document anchors."""
+    system = prompt_guidance(context) + (
+        f"Translate the whole passage from {context['source_language']} to {context['target_language']}. "
+        "The text field shows the passage as read. Its spans are formatting boundaries, not independent sentences. "
+        "Write one fluent, idiomatic translation, preserving meaning, names, negation, numbers, placeholders and inline <b>/<i> tags. "
+        "Distribute it among the spans in order. Keep emphasis on the corresponding meaning. "
+        "Do not repeat read-only text between spans. "
+        'Return only a JSON object {"spans":["..."]} with exactly one nonempty translated string per input span.'
+    )
+    reference = budget(context, [text, *spans], thinking)
+    for attempt in range(2):
+        if cancelled():
+            raise InterruptedError("Tarefa cancelada.")
+        prompt = json.dumps(
+            {"context": reference, "text": text, "spans": spans}, ensure_ascii=False
+        )
+        try:
+            content = chat(
+                model,
+                system,
+                prompt,
+                thinking=thinking,
+                activity=activity,
+                json_output=True,
+            )
+        except CompletionLimitError:
+            if attempt:
+                raise
+            reference = {
+                k: v
+                for k, v in reference.items()
+                if k not in ("memory", "earlier", "later", "table")
+            }
+            continue
+        try:
+            data = json.loads(content)
+        except ValueError:
+            data = None
+        values = data.get("spans") if isinstance(data, dict) else None
+        if (
+            isinstance(values, list)
+            and len(values) == len(spans)
+            and all(isinstance(v, str) and v.strip() for v in values)
+        ):
+            return [v.strip() for v in values]
+        system += (
+            f" Correct the response structure. Return exactly {len(spans)} strings."
+        )
+    raise ValueError(
+        "Não foi possível alinhar a tradução com a formatação do parágrafo. Confere a seleção e retoma a tarefa."
+    )
 
 
 def review_parts(source: str, target: str) -> list[tuple[str, str, str]]:
@@ -778,7 +887,7 @@ def review_text(model, context, source, target, *, thinking, activity, cancelled
     reference = {
         key: value
         for key, value in context.items()
-        if key not in ("previous", "next", "approved", "table")
+        if key not in ("previous", "next", "earlier", "later", "approved", "table")
     }
     try:
         return ask(source, target, reference, "review_compact")
@@ -1022,12 +1131,11 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     )
     translating = item["kind"] == "translate"
     missing_only = options.get("missing_only", False)
-    thinking = options.get("enable_thinking")
     segments = [(i, block) for i, block in enumerate(blocks) if editable_block(block)]
     scoped = list(enumerate(segments, start=1))
 
     saved = SavedDocument(document)
-    references = References(segments)
+    references = References(segments, blocks, document["format"])
 
     section = options.get("section")
     if section is not None:
@@ -1047,14 +1155,6 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             raise ValueError("A seleção foi alterada. Volta a escolher os segmentos.")
     else:
         options["selection"] = [b["id"] for _, (_, b) in scoped]
-    diagnostics = dict(
-        prompt_version=2,
-        temperature=0.2,
-        parameters_confirmed=False,
-        model=item["model"],
-        thinking=thinking,
-        worker_schema=2,
-    )
 
     def filled(block):
         text = block.get("target", "")
@@ -1075,6 +1175,24 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             )
         )
     ]
+    # A recovered job may only need to commit its hand-off, with no inference left.
+    if item["progress"] < len(work):
+        model = job_settings(db, item["kind"] == "review", options)
+        item = dict(item, model=model.name)
+        if not item["progress"]:
+            options["model"] = model.name
+        db.execute("UPDATE jobs SET model=? WHERE id=?", (model.name, item["id"]))
+        model.check_available()
+    thinking = options.get("enable_thinking")
+    diagnostics = dict(
+        prompt_version=3,
+        temperature=0.2,
+        parameters_confirmed=False,
+        model=item["model"],
+        thinking=thinking,
+        worker_schema=2,
+    )
+
     with db:
         db.execute("BEGIN IMMEDIATE")
         if item["progress"]:
@@ -1108,7 +1226,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             (json.dumps(options, ensure_ascii=False), len(work), item["id"]),
         )
         db.execute(
-            "INSERT INTO job_activity(job_id,section_title,thinking,started) VALUES(?,?,?,?) ON CONFLICT(job_id) DO NOTHING",
+            "INSERT INTO job_activity(job_id,section_title,thinking,started) VALUES(?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET thinking=excluded.thinking",
             (
                 item["id"],
                 section["title"] if section else "",
@@ -1131,6 +1249,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         )
 
     # On a worker restart the same snapshot and committed cursor resume the job.
+    translated_spans = {}
     cursor = item["progress"]
     for completed, (number, index, block) in enumerate(work[cursor:], start=cursor + 1):
         if cancelled():
@@ -1158,12 +1277,27 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         source = block["source"]
         target = block.get("target", "")
         status = block.get("status")
+        # Only group contiguous, eligible spans within this selection. Never
+        # translate through a manual edit, an approval or a sample boundary.
+        start = number - 1
+        end = start + 1
+        if translating and number not in translated_spans:
+            limit = (
+                min(5, len(work))
+                if options.get("sample") and completed <= 5
+                else len(work)
+            )
+            for pos in range(completed, limit):
+                if end >= references.ends[start] or work[pos][0] != end + 1:
+                    break
+                end += 1
+        passage = references.passage(start, end)
         terms = relevant_terms(db, document["id"])
-        related = [term for term in terms if contains_term(source, term["source"])]
+        related = [term for term in terms if contains_term(passage, term["source"])]
         matches = memory_matches(
             db,
             item["project_id"],
-            source,
+            passage,
             project["source_lang"],
             project["target_lang"],
         )
@@ -1187,7 +1321,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             "spelling": project.get("spelling", ""),
             "source_language": project["source_lang"],
             "target_language": project["target_lang"],
-            **references.around(saved.blocks, number - 1),
+            **references.around(saved.blocks, start, end),
             "terms": [
                 {key: term[key] for key in ("source", "target", "alternatives", "mode")}
                 for term in related
@@ -1204,15 +1338,37 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
             if prefix:
                 rich = rich[len(prefix) :]
             try:
-                output = translate_text(
-                    item["model"],
-                    context,
-                    rich,
-                    rich_text=document["format"] == "docx",
-                    cancelled=cancelled,
-                    thinking=thinking,
-                    activity=activity,
-                )
+                if end > start + 1:
+                    spans = [
+                        WRAP.sub(
+                            " ", b.get("meta", {}).get("rich_source") or b["source"]
+                        )
+                        for _, b in segments[start:end]
+                    ]
+                    outputs = translate_spans(
+                        model, context, passage, spans, thinking, activity, cancelled
+                    )
+                    translated_spans.update(enumerate(outputs, start=number))
+                if number in translated_spans:
+                    output = translated_spans.pop(number)
+                else:
+                    output = translate_text(
+                        model,
+                        context,
+                        WRAP.sub(" ", rich)
+                        if block.get("meta", {}).get("wrapped")
+                        else rich,
+                        rich_text=document["format"] == "docx",
+                        cancelled=cancelled,
+                        thinking=thinking,
+                        activity=activity,
+                    )
+                if document["format"] == "docx":
+                    output = (
+                        rich[: len(rich) - len(rich.lstrip())]
+                        + output.strip()
+                        + rich[len(rich.rstrip()) :]
+                    )
             except (ValueError, OSError, RuntimeError) as error:
                 raise SegmentError(block, number, len(segments), error) from error
             if prefix:
@@ -1232,7 +1388,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         else:
             try:
                 findings, question = review_text(
-                    item["model"],
+                    model,
                     context,
                     source,
                     target,

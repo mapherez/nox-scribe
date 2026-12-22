@@ -143,12 +143,7 @@ function ReviewItem({
     .filter(Boolean)
     .map((k) => reviewLabels[k] || k)
     .join(" · ");
-  return issue.severity === "preference" ? (
-    <details className="proposal">
-      <summary>{title}</summary>
-      {contents}
-    </details>
-  ) : (
+  return (
     <article className="proposal">
       <strong>{title || "Proposta anterior"}</strong>
       {contents}
@@ -241,6 +236,8 @@ export function SegmentRow({
   showMemory,
   saveExcerpt,
   excerptNotice,
+  approve,
+  advance,
 }: {
   b: Block;
   selected: boolean;
@@ -257,6 +254,8 @@ export function SegmentRow({
   showMemory: () => void;
   saveExcerpt: () => void;
   excerptNotice?: string;
+  approve?: () => void;
+  advance?: boolean;
 }) {
   const [editingProposal, setEditingProposal] = useState(false);
   const [dismiss, setDismiss] = useState<number | null>(null);
@@ -414,28 +413,6 @@ export function SegmentRow({
             )}
           </div>
         )}
-        {selected && !reader && (
-          <button
-            type="button"
-            className="button excerpt-open"
-            disabled={locked || !value.trim() || preview}
-            title={
-              preview
-                ? "Resolve a proposta para escolheres o texto a guardar."
-                : "Escolher um excerto do original e da tradução para reutilizar."
-            }
-            onClick={saveExcerpt}
-          >
-            <Icon name="memory" />
-            Guardar na memória…
-          </button>
-        )}
-        {selected && excerptNotice && (
-          <p className="excerpt-success" role="status">
-            <Icon name="check" />
-            {excerptNotice}
-          </p>
-        )}
         {selected && !!related.length && (
           <div className="hints">
             <Icon name="book" />
@@ -533,6 +510,36 @@ export function SegmentRow({
                 )}
               </div>
             ))}
+          </div>
+        )}
+        {selected && !reader && !!value.trim() && !preview && (
+          <div className="actions segment-actions">
+            {approve && (
+              <button
+                className="button primary"
+                aria-keyshortcuts="Control+Enter Meta+Enter"
+                onClick={approve}
+              >
+                {advance ? "Aprovar e avançar" : "Aprovar"} <kbd>⌘ / Ctrl ↵</kbd>
+              </button>
+            )}
+            {b.status === "approved" && !approve && <small>Aprovado</small>}
+            <button
+              type="button"
+              className="button excerpt-open"
+              disabled={locked}
+              title="Escolher um excerto do original e da tradução para reutilizar."
+              onClick={saveExcerpt}
+            >
+              <Icon name="memory" />
+              Guardar na memória…
+            </button>
+            {selected && excerptNotice && (
+              <p className="excerpt-success" role="status">
+                <Icon name="check" />
+                {excerptNotice}
+              </p>
+            )}
           </div>
         )}
       </div>

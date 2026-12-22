@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Callable
+from dataclasses import dataclass, field
 import json
 import os
 import urllib.error
@@ -14,25 +15,99 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("oMLX returned a redirect; external inference is refused")
 
 
-def local_model_url() -> str:
-    value = os.getenv("OMLX_BASE_URL", "http://host.docker.internal:8000/v1").rstrip(
-        "/"
+@dataclass(frozen=True)
+class LocalModel:
+    name: str
+    base_url: str
+    key: str = field(repr=False)
+
+    def request(self, path, data=None):
+        parsed = urllib.parse.urlsplit(self.base_url)
+        if (
+            parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.scheme not in {"http", "https"}
+            or parsed.hostname
+            not in {"host.docker.internal", "localhost", "127.0.0.1", "::1"}
+            or parsed.path not in ("", "/v1")
+            or parsed.port == 0
+        ):
+            raise ValueError("Confere o URL local nas Definições da aplicação.")
+        if not self.key or not all(33 <= ord(c) <= 126 for c in self.key):
+            raise ValueError("Confere a chave de API nas Definições da aplicação.")
+        return urllib.request.Request(
+            f"{parsed.scheme}://{parsed.netloc}/v1/{path}",
+            data,
+            headers={
+                "Authorization": "Bearer " + self.key,
+                "Content-Type": "application/json",
+            },
+        )
+
+    def verify_response(self, body):
+        # Some compatible servers omit this field. Never accept a declared substitution.
+        if isinstance(body, dict) and body.get("model") and body["model"] != self.name:
+            raise ValueError(
+                "O servidor respondeu com um modelo diferente. Confere a configuração do servidor local."
+            )
+
+    def check_available(self):
+        request = self.request("models")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect
+        )
+        try:
+            with opener.open(request, timeout=20) as response:
+                body = json.loads(response.read(1 << 20))
+        except urllib.error.HTTPError as error:
+            error.close()
+            raise completion_error({}, error.code) from error
+        except OSError as error:
+            raise RuntimeError(
+                "Sem resposta do servidor local. Testa a ligação nas Definições."
+            ) from error
+        except ValueError as error:
+            raise ValueError(
+                "O servidor local não devolveu uma lista de modelos válida."
+            ) from error
+        models = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(models, list) or not any(
+            isinstance(m, dict) and m.get("id") == self.name for m in models
+        ):
+            raise ValueError(
+                "Modelo indisponível. Confere a lista nas Definições da aplicação e retoma a tarefa."
+            )
+
+
+def job_settings(db, review, options):
+    # Read once per attempt. Never store the connection or credential in a job.
+    config = dict(
+        db.execute("""SELECT key,value FROM config WHERE key IN
+        ('omlx_base_url','omlx_api_key','default_model','review_model','thinking','review_thinking')""")
     )
-    parsed = urllib.parse.urlparse(value)
-    if (
-        parsed.username is not None
-        or parsed.query
-        or parsed.fragment
-        or parsed.scheme != "http"
-        or parsed.hostname
-        not in {
-            "host.docker.internal",
-            "localhost",
-            "127.0.0.1",
-        }
-    ):
-        raise ValueError("OMLX_BASE_URL must point to the local Mac host")
-    return value
+    primary = config.get("default_model", "").strip()
+    if not primary:
+        raise ValueError(
+            "Escolhe um modelo nas Definições da aplicação e retoma a tarefa."
+        )
+    reviewer = config.get("review_model", "").strip() or primary
+    model = LocalModel(
+        reviewer if review else primary,
+        config.get(
+            "omlx_base_url",
+            os.getenv("OMLX_BASE_URL") or "http://host.docker.internal:8000/v1",
+        )
+        .strip()
+        .rstrip("/"),
+        config.get("omlx_api_key", os.getenv("OMLX_API_KEY", "")),
+    )
+    for key in ("enable_thinking", "review_thinking", "review_model"):
+        options.pop(key, None)
+    thinking = config.get("review_thinking" if review else "thinking")
+    if thinking in ("on", "off"):
+        options["enable_thinking"] = thinking == "on"
+    return model
 
 
 class CompletionLimitError(ValueError):
@@ -51,7 +126,9 @@ def completion_error(body: object, status: int | None = None) -> Exception:
     message = detail.get("message") if isinstance(detail, dict) else detail
     text = message.lower() if isinstance(message, str) else ""
     if status in (401, 403):
-        return RuntimeError("O oMLX recusou a chave. Confere OMLX_API_KEY.")
+        return RuntimeError(
+            "O oMLX recusou a chave. Confere a chave de API nas Definições."
+        )
     if (
         code == "context_length_exceeded"
         or "prompt is too long" in text
@@ -64,7 +141,7 @@ def completion_error(body: object, status: int | None = None) -> Exception:
         )
     if status == 404 or "model not found" in text:
         return RuntimeError(
-            "Modelo indisponível. Confere o identificador do modelo carregado."
+            "Modelo indisponível. Confere a lista de modelos nas Definições da aplicação."
         )
     if "aborted" in text:
         return RuntimeError("O servidor interrompeu o pedido (Request aborted).")
@@ -87,7 +164,9 @@ def stream_events(response):
         yield "\n".join(data)
 
 
-def stream_completion(response, activity: Activity | None, json_output: bool) -> dict:
+def stream_completion(
+    response, model: LocalModel, activity: Activity | None, json_output: bool
+) -> dict:
     parts = []
     reason = None
     preview = prefix = ""
@@ -104,6 +183,7 @@ def stream_completion(response, activity: Activity | None, json_output: bool) ->
             raise ValueError("O oMLX enviou um evento de streaming inválido.")
         if "error" in frame or "detail" in frame:
             raise completion_error(frame)
+        model.verify_response(frame)
         choices = frame.get("choices")
         if not choices:  # Usage and timing frames have no choice.
             continue
@@ -139,7 +219,7 @@ def stream_completion(response, activity: Activity | None, json_output: bool) ->
 
 
 def chat(
-    model: str,
+    model: LocalModel,
     system: str,
     user: str,
     *,
@@ -148,9 +228,8 @@ def chat(
     activity: Activity | None = None,
     json_mode: bool = True,
 ) -> str:
-    endpoint = local_model_url() + "/chat/completions"
     payload = {
-        "model": model,
+        "model": model.name,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -162,14 +241,7 @@ def chat(
         payload["chat_template_kwargs"] = {"enable_thinking": thinking}
     if json_output and json_mode:
         payload["response_format"] = {"type": "json_object"}
-    headers = {"Content-Type": "application/json"}
-    if key := os.getenv("OMLX_API_KEY"):
-        headers["Authorization"] = "Bearer " + key
-    elif urllib.parse.urlparse(endpoint).hostname == "host.docker.internal":
-        raise ValueError("OMLX_API_KEY is required for the Docker-to-host connection")
-    request = urllib.request.Request(
-        endpoint, json.dumps(payload).encode(), headers=headers, method="POST"
-    )
+    request = model.request("chat/completions", json.dumps(payload).encode())
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     if activity:
         activity("waiting", "")
@@ -179,7 +251,7 @@ def chat(
         ) as response:
             media_type = getattr(response, "headers", {}).get("Content-Type", "")
             if media_type.partition(";")[0].strip().lower() == "text/event-stream":
-                body = stream_completion(response, activity, json_output)
+                body = stream_completion(response, model, activity, json_output)
             else:
                 body = json.load(response)
     except urllib.error.HTTPError as error:
@@ -214,6 +286,7 @@ def chat(
         ) from error
     if isinstance(body, dict) and ("error" in body or "detail" in body):
         raise completion_error(body)
+    model.verify_response(body)
     choices = body.get("choices") if isinstance(body, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ValueError("A resposta do oMLX não contém uma escolha de chat.")

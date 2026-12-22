@@ -16,6 +16,7 @@ func TestModelDiagnostics(t *testing.T) {
 	}{
 		{401, 0, "m", "", "chave"}, {403, 0, "m", "", "chave"}, {200, 0, "missing", "", "disponível"},
 		{200, 200, "m", "invalid", "JSON"}, {200, 500, "m", "out of memory secret-synthetic", "memória"},
+		{200, 200, "m", `{"model":"other","choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}`, "modelo diferente"},
 		{200, 200, "m", `{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}`, `"generation":true`},
 	} {
 		t.Run(scenario.want, func(t *testing.T) {

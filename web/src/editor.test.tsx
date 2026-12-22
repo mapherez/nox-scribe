@@ -1,3 +1,4 @@
+import { Reading } from "./Reading";
 import { ExportSheet } from "./ExportSheet";
 import { JobProgress } from "./JobControls";
 import { SegmentRow } from "./Segments";
@@ -156,7 +157,6 @@ const project: Project = {
   audience: "",
   tone: "",
   context: "",
-  model: "",
   kind: "technical",
 };
 const doc: Doc = {
@@ -308,4 +308,65 @@ it("offers both import workflows and labels an incomplete approval as a draft on
 
 it("ignores empty DOCX formatting when counting translations", () => {
   expect(counts([{ ...base, target: "<b></b>", meta: { kind: "docx" } }]).translated).toBe(0);
+});
+
+it("reads formatted fragments as prose with no visible navigation labels", () => {
+  const part = (id: string, source: string, target: string, path?: string) => ({
+    ...base,
+    id,
+    source,
+    target,
+    meta: { path },
+  });
+  const separator = (id: string, source: string) => ({
+    ...base,
+    id,
+    source,
+    target: source,
+    status: "protected",
+  });
+  function read(blocks: Block[], format: string) {
+    const scope = blocks.filter((b) => b.status !== "protected");
+    const html = renderToStaticMarkup(
+      <Reading
+        blocks={blocks}
+        scope={scope}
+        format={format}
+        language="pt"
+        size="normal"
+        target={(b) => b.target}
+        numbers={new Map(scope.map((b, i) => [b.id, i + 1]))}
+        open={vi.fn()}
+      />,
+    );
+    return html.replace(/<\/p>/g, "\n").replace(/<[^>]+>/g, "");
+  }
+  expect(
+    read(
+      [
+        part("1", "The", "A"),
+        separator("2", " **"),
+        part("3", "new", "nova"),
+        separator("4", "** ["),
+        part("5", "rule", "regra"),
+        separator("6", "](https://invalid.example)"),
+        part("7", ".", "."),
+        separator("8", "\n\n"),
+        part("9", "End.", "Fim."),
+      ],
+      "md",
+    ),
+  ).toBe("A nova regra.\nFim.\n");
+  expect(
+    read(
+      [
+        part("1", "The ", "O", "p1"),
+        part("2", "new", "novo", "p1"),
+        separator("3", " "),
+        part("4", "rule.", "regulamento.", "p1"),
+        part("5", "End.", "Fim.", "p2"),
+      ],
+      "docx",
+    ),
+  ).toBe("O novo regulamento.\nFim.\n");
 });

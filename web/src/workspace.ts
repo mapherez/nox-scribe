@@ -7,7 +7,6 @@ export type User = {
 };
 export const languagePattern = "[a-zA-Z]{2,3}(-[a-zA-Z]{4})?(-([a-zA-Z]{2}|[0-9]{3}))?";
 export type Project = {
-  review_model?: string;
   has_documents?: boolean;
   id: string;
   name: string;
@@ -19,7 +18,6 @@ export type Project = {
   audience: string;
   source_lang: string;
   target_lang: string;
-  model: string;
   role: string;
 };
 export type Named = { id: string; name: string };
@@ -85,6 +83,8 @@ export type Block = {
     heading?: boolean;
     prefix?: string;
     rich_source?: string;
+    before?: string;
+    after?: string;
   };
 };
 export type Progress = { total: number; translated: number; approved: number; suggestions: number };

@@ -1,8 +1,8 @@
+import { Reading } from "./Reading";
 import { AlignmentPreview } from "./WorkspaceViews";
 import { ExcerptSelection, type ExcerptPick } from "./ExcerptSelection";
 import { MemoryExcerpt, SegmentMemory } from "./MemoryExcerpt";
 import { UndoTask } from "./UndoTask";
-import { DeleteItem } from "./Trash";
 import {
   useCallback,
   useEffect,
@@ -16,14 +16,13 @@ import {
 import { HttpError, request, readIfChanged } from "./api";
 import { Diff, SegmentRow } from "./Segments";
 import { ExportSheet } from "./ExportSheet";
-import { JobProgress, PipelineOptions, ThinkingSelect } from "./JobControls";
+import { JobProgress, PipelineOptions } from "./JobControls";
 import { Drafts } from "./drafts";
-import { Icon, Meter, Modal, Notice, RouteLink, Search } from "./ui";
+import { LanguageField, Icon, Meter, Modal, Notice, RouteLink, Search } from "./ui";
 import {
   counts,
   editable,
   language,
-  languagePattern,
   hasTranslation,
   plainDocumentText,
   sectionAt,
@@ -41,7 +40,6 @@ import {
   type Position,
   type Project,
   type Term,
-  type Thinking,
   type User,
   type Version,
 } from "./workspace";
@@ -55,16 +53,7 @@ type Filter =
   | "pending"
   | "suggestions"
   | "warnings";
-type Panel =
-  | "reading"
-  | "verify"
-  | "undo"
-  | "export"
-  | "history"
-  | "glossary"
-  | "memory"
-  | "options"
-  | null;
+type Panel = "reading" | "verify" | "undo" | "export" | "history" | "glossary" | "memory" | null;
 export type LeaveGuard = MutableRefObject<(() => Promise<boolean>) | null>;
 const jobLabels: Record<string, string> = {
   import: "Importação",
@@ -93,11 +82,13 @@ function matches(b: Block, filter: Filter, divergent: Set<string>) {
     case "missing":
       return !hasTranslation(b);
     case "pending":
-      return b.status !== "approved" || !hasTranslation(b);
+      return b.status !== "approved" && hasTranslation(b);
     case "suggestions":
       return !!proposal(b);
     case "unreviewed":
-      return b.reviewed_version == null || b.reviewed_version !== (b.version ?? 0);
+      return (
+        hasTranslation(b) && (b.reviewed_version == null || b.reviewed_version !== (b.version ?? 0))
+      );
     case "changed":
       return b.reviewed_version != null && b.reviewed_version !== (b.version ?? 0);
     case "divergent":
@@ -136,8 +127,15 @@ export function Editor({
   const [jobs, setJobs] = useState<Job[]>([]);
   const latestJobs = useRef<Job[]>([]);
   const lastFullRead = useRef(0);
+  const [exportId, setExportId] = useState("");
   const [versions, setVersions] = useState<Version[]>([]);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (error)
+      workspaceRef.current
+        ?.querySelector(":scope > [role=alert]")
+        ?.scrollIntoView({ block: "nearest" });
+  }, [error]);
   const [loadError, setLoadError] = useState<{ status?: number } | null>(null);
   const [message, setMessage] = useState("");
   const [activeId, setActiveId] = useState("");
@@ -159,21 +157,12 @@ export function Editor({
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [termRevision, reloadTerms] = useState(0);
   const [terms, setTerms] = useState<Term[]>([]);
-  const [model, setModel] = useState(project.model);
   const [combined, setCombined] = useState(false);
-  const [pipeline, setPipeline] = useState({
-    reviewModel: project.review_model || "",
-    reviewThinking: "default" as Thinking,
-    sample: false,
-  });
-  const [modelError, setModelError] = useState("");
-  const [thinking, setThinking] = useState<Thinking>("default");
+  const [sample, setSample] = useState(false);
   const [sectionId, setSectionId] = useState("");
   const [rangeStart, setRangeStart] = useState("1");
   const [rangeEnd, setRangeEnd] = useState("1");
-  const [models, setModels] = useState<string[]>([]);
-  const sizeKey = readingSizeKey(user.Subject);
-  const [textSize, setTextSize] = useState(() => readStored<string>(sizeKey) || "normal");
+  const [textSize] = useState(() => readStored<string>(readingSizeKey(user.Subject)) || "normal");
   const [format, setFormat] = useState("");
 
   const [locked, setLocked] = useState(false);
@@ -324,21 +313,10 @@ export function Editor({
           if (mounted) setError(e.message);
         });
     }
-    if (panel === "options" && !reader)
-      request<string[]>("/api/models")
-        .then((m) => {
-          if (mounted) {
-            setModelError("");
-            setModels(m);
-          }
-        })
-        .catch((e) => {
-          if (mounted) setModelError(e.message);
-        });
     return () => {
       mounted = false;
     };
-  }, [panel, path, reader]);
+  }, [panel, path]);
   const segments = useMemo(() => (doc?.blocks || []).filter(editable), [doc?.blocks]);
   const numbers = useMemo(() => new Map(segments.map((b, i) => [b.id, i + 1])), [segments]);
   const progress = useMemo(() => counts(segments), [segments]);
@@ -396,15 +374,12 @@ export function Editor({
     [scoped, filter, query, pinnedId, divergent],
   );
   const active = visible.find((b) => b.id === activeId) || visible[0];
+  const visibleIndex = active ? visible.indexOf(active) : -1;
+  const hasNextApproval =
+    !!active && visible.some((b) => b.id !== active.id && b.status !== "approved");
   const activeNumber = active ? numbers.get(active.id) || 1 : 0;
   const pageSize = 80;
-  const firstOnPage =
-    Math.floor(
-      Math.max(
-        0,
-        visible.findIndex((b) => b.id === active?.id),
-      ) / pageSize,
-    ) * pageSize;
+  const firstOnPage = Math.floor(Math.max(0, visibleIndex) / pageSize) * pageSize;
   const pageSegments = visible.slice(firstOnPage, firstOnPage + pageSize);
   const edit = (b: Block, text: string) => {
     setPinnedId(b.id);
@@ -498,10 +473,17 @@ export function Editor({
     setFilter("all");
     choose(blockId, true);
   }
+  function showResults() {
+    const toolbar = toolbarRef.current;
+    if (toolbar && window.scrollY > 0 && toolbar.getBoundingClientRect().top <= 1)
+      toolbar.previousElementSibling?.scrollIntoView({ block: "start" });
+  }
   const selectFilter = (f: Filter, scope = scoped, focus = false) => {
+    setPinnedId("");
     setFilter(f);
     const first = scope.find((b) => matches(b, f, divergent));
     if (first) choose(first.id, focus);
+    if (!focus) showResults();
   };
   const writing = async (fn: () => Promise<void>, { saveDrafts = true } = {}) => {
     if (reader || lock.current) return;
@@ -601,21 +583,11 @@ export function Editor({
   ) {
     if (kind !== "export" && customRange && !validRange) return;
     void writing(async () => {
-      await request(path + "/jobs", "POST", {
+      const job = await request<{ id: string }>(path + "/jobs", "POST", {
         kind,
         delivery,
         revision: delivery ? doc?.revision : undefined,
-        model: kind === "review" ? pipeline.reviewModel : model,
-        ...(kind === "translate_review"
-          ? {
-              review_model: pipeline.reviewModel,
-              sample: pipeline.sample,
-              review_thinking:
-                pipeline.reviewThinking === "default"
-                  ? undefined
-                  : pipeline.reviewThinking === "on",
-            }
-          : {}),
+        sample: kind === "translate_review" ? sample : undefined,
         format: format || doc?.format,
         missing_only: kind === "translate" && missingOnly,
         section_id: kind === "export" ? undefined : section?.id,
@@ -623,10 +595,9 @@ export function Editor({
           kind !== "export" && customRange
             ? { first_id: scoped[0].id, last_id: scoped[scoped.length - 1].id }
             : undefined,
-        enable_thinking:
-          kind === "export" || thinking === "default" ? undefined : thinking === "on",
       });
-      setMessage(kind === "export" ? "A preparar o ficheiro para descarregar." : "");
+      if (kind === "export") setExportId(job.id);
+      setMessage("");
       await refresh();
     });
   }
@@ -641,6 +612,8 @@ export function Editor({
   };
   const running =
     jobs.find((j) => j.status === "running") || jobs.find((j) => j.status === "queued");
+  const latestExport = jobs.find((j) => j.kind === "export");
+  const download = versions.find((v) => v.id === exportId);
   const paused = jobs.find((j) => j.status === "paused");
   const latestTask =
     running ||
@@ -671,16 +644,29 @@ export function Editor({
     return () => observer.disconnect();
   }, [ready]);
   const missing = scopeProgress.total - scopeProgress.translated;
+  const reviewStart = missing
+    ? scoped.findIndex((b) => hasTranslation(b) && b.status !== "approved")
+    : -1;
+  let reviewEnd = reviewStart;
+  if (reviewStart >= 0)
+    while (reviewEnd + 1 < scoped.length && hasTranslation(scoped[reviewEnd + 1])) reviewEnd++;
+  const reviewRange =
+    reviewStart < 0
+      ? null
+      : [numbers.get(scoped[reviewStart].id)!, numbers.get(scoped[reviewEnd].id)!];
   const unapproved = scopeProgress.total - scopeProgress.approved;
   const scopeName = section ? "esta secção" : customRange ? "intervalo" : "documento";
   const warnings = segments.filter((b) => b.qa?.some((q) => !q.dismissed)).length;
   const unreviewed = scoped.filter((b) => matches(b, "unreviewed", divergent)).length;
+  const hasDrafts =
+    doc?.mode === "translation" &&
+    scoped.some((b) => hasTranslation(b) && b.status !== "approved" && b.status !== "edited");
   const filterOptions: [Filter, string, number][] = [
     ["all", "Todos", scopeProgress.total],
     ["missing", "Por traduzir", missing],
-    ["pending", "Por aprovar", unapproved],
+    ["pending", "Por aprovar", unapproved - missing],
     ["suggestions", "Sugestões", scopeProgress.suggestions],
-    ["unreviewed", "Sem revisão válida", unreviewed],
+    ["unreviewed", "Por rever pela IA", unreviewed],
     [
       "changed",
       "Alterados após revisão",
@@ -700,8 +686,7 @@ export function Editor({
     if (failedDraftId) void refresh();
   }, [failedDraftId, refresh]);
   const issueBlock = segments.find((b) => b.id === draftError?.[0]);
-  const showProgress = doc?.mode === "review" || (!missing && scopeProgress.total > 0);
-  const currentCount = showProgress ? scopeProgress.approved : scopeProgress.translated;
+
   const recentHistory = history.filter((h) => historyFilter === "all" || h.block_id === active?.id);
   return (
     <>
@@ -715,7 +700,7 @@ export function Editor({
             !reader &&
             (e.ctrlKey || e.metaKey) &&
             e.key === "Enter" &&
-            !(e.target as HTMLElement).closest("form") &&
+            (e.target as HTMLElement).matches(".target-editor") &&
             !e.nativeEvent.isComposing
           ) {
             e.preventDefault();
@@ -726,6 +711,13 @@ export function Editor({
         {error && !panel && (
           <Notice error onClose={() => setError("")}>
             {error}
+            {user.Owner && /modelo|omlx|chave de api/i.test(error) && (
+              <div>
+                <RouteLink className="text-action" navigate={navigate} page="settings">
+                  Abrir definições do LLM
+                </RouteLink>
+              </div>
+            )}
           </Notice>
         )}
         {loadError ? (
@@ -795,25 +787,22 @@ export function Editor({
                           ? "Alterações por guardar"
                           : "Guardado"}
                 </span>
-                {!reader && (
-                  <DeleteItem
-                    kind="document"
-                    id={id}
-                    name={doc.name}
-                    before={() => drafts.flush()}
-                    done={() => navigate(project.id)}
-                  />
+                {(ready || versions.length > 0) && (
+                  <button
+                    className={
+                      ready && progress.total && progress.approved === progress.total
+                        ? "button primary"
+                        : "button"
+                    }
+                    onClick={() => {
+                      setPanel("export");
+                      void refresh();
+                    }}
+                  >
+                    <Icon name="download" />
+                    {reader ? "Versões" : "Exportar"}
+                  </button>
                 )}
-                <button
-                  className="button"
-                  onClick={() => {
-                    setPanel("export");
-                    void refresh();
-                  }}
-                >
-                  <Icon name="download" />
-                  {reader ? "Versões" : "Exportar"}
-                </button>
               </div>
             </header>
             {draftError && issueBlock && (
@@ -853,24 +842,8 @@ export function Editor({
                       });
                     }}
                   >
-                    <label>
-                      Origem
-                      <input
-                        name="source_lang"
-                        defaultValue={doc.source_lang}
-                        required
-                        pattern={languagePattern}
-                      />
-                    </label>
-                    <label>
-                      Destino
-                      <input
-                        name="target_lang"
-                        defaultValue={doc.target_lang}
-                        required
-                        pattern={languagePattern}
-                      />
-                    </label>
+                    <LanguageField label="Origem" name="source_lang" initial={doc.source_lang} />
+                    <LanguageField label="Destino" name="target_lang" initial={doc.target_lang} />
                     <button className="button">Confirmar línguas</button>
                   </form>
                 )}
@@ -948,6 +921,11 @@ export function Editor({
                   {jobLabels[failed.kind]} interrompida{failed.section && " · " + failed.section}
                 </strong>
                 <p>{failed.error}</p>
+                {user.Owner && /modelo|omlx|chave de api/i.test(failed.error) && (
+                  <RouteLink className="text-action" navigate={navigate} page="settings">
+                    Abrir definições do LLM
+                  </RouteLink>
+                )}
                 {failed.total > 0 && (
                   <small>
                     Segmentos processados · {failed.progress} de {failed.total}
@@ -989,13 +967,6 @@ export function Editor({
                           openSection("@range");
                           setRangeStart(first);
                           setRangeEnd(first);
-                          setThinking(
-                            failed.enable_thinking == null
-                              ? "default"
-                              : failed.enable_thinking
-                                ? "on"
-                                : "off",
-                          );
                           requestAnimationFrame(() =>
                             document.getElementById("task-range-start")?.focus(),
                           );
@@ -1057,107 +1028,137 @@ export function Editor({
                     </label>
                   </div>
                 )}
-                {!reader && (
-                  <>
-                    <div className="task-actions">
-                      {doc.mode === "translation" && (
+                {!reader && !running && !paused && !doc.pair_reason && (
+                  <div className="task-actions">
+                    {doc.mode === "translation" && missing > 0 && (
+                      <>
                         <button
                           className="button primary"
-                          disabled={!!running || locked || !missing}
-                          title={
-                            !missing && scopeProgress.total
-                              ? "Todos os segmentos da seleção já têm tradução."
-                              : undefined
-                          }
+                          disabled={locked}
                           onClick={() => start("translate")}
                         >
                           Traduzir {scopeName}
                         </button>
-                      )}
-                      <button
-                        className={doc.mode === "review" ? "button primary" : "button"}
-                        disabled={!!running || locked || !!missing || !unapproved}
-                        aria-describedby={missing && !running ? "scope-review-help" : undefined}
-                        onClick={() => start("review")}
-                      >
-                        Rever {scopeName}
-                      </button>
-                      {doc.mode === "translation" && (
                         <button
                           className="button"
-                          disabled={!!running || !!paused || locked || !unapproved}
+                          disabled={locked}
                           onClick={() => setCombined(true)}
                         >
                           Traduzir e rever
                         </button>
-                      )}
-                    </div>
-                    <button
-                      className="text-action"
-                      disabled={locked}
-                      onClick={() =>
-                        void writing(async () => {
-                          validator.current = "";
-                          await refresh();
-                          setPanel("verify");
-                        })
-                      }
-                    >
-                      Verificar documento
-                    </button>
-                    <details className="task-settings">
-                      <summary>
-                        <Icon name="settings" />
-                        Opções da tarefa
-                        {thinking !== "default" && (
-                          <span className="muted">
-                            {" "}
-                            · Thinking {thinking === "on" ? "ativo" : "inativo"}
-                          </span>
-                        )}
-                      </summary>
-                      <div className="task-settings-body">
-                        <ThinkingSelect value={thinking} onChange={setThinking} />
-                        <button
-                          type="button"
-                          className="text-action"
-                          disabled={!!running || locked}
-                          title={
-                            running
-                              ? "Aguarda que a tarefa termine."
-                              : "Ver as traduções e revisões que podes anular neste documento."
-                          }
-                          onClick={() => void writing(async () => setPanel("undo"))}
-                        >
-                          <Icon name="undo" />
-                          {doc.mode === "review"
-                            ? "Anular revisão…"
-                            : "Anular tradução ou revisão…"}
-                        </button>
-                      </div>
-                    </details>
-                  </>
+                      </>
+                    )}
+                    {reviewRange && (
+                      <button
+                        className="button"
+                        disabled={locked}
+                        onClick={() => {
+                          openSection("@range");
+                          setRangeStart(String(reviewRange[0]));
+                          setRangeEnd(String(reviewRange[1]));
+                          choose(scoped[reviewStart].id);
+                        }}
+                      >
+                        Selecionar{" "}
+                        {reviewRange[0] === reviewRange[1]
+                          ? "segmento " + reviewRange[0]
+                          : "segmentos " + reviewRange[0] + "–" + reviewRange[1]}{" "}
+                        para revisão
+                      </button>
+                    )}
+                    {!missing && (unapproved > 0 || (customRange && !validRange)) && (
+                      <button
+                        className="button primary"
+                        disabled={locked || !!missing || !unapproved}
+                        onClick={() => start("review")}
+                      >
+                        Rever {scopeName}
+                      </button>
+                    )}
+                    {hasDrafts && (
+                      <button
+                        className="button"
+                        disabled={locked}
+                        onClick={() => {
+                          const where = section
+                            ? "da secção «" + section.title + "»"
+                            : customRange
+                              ? "do intervalo " + from + "–" + to
+                              : "do documento inteiro";
+                          if (
+                            window.confirm(
+                              "Voltar a traduzir os rascunhos " +
+                                where +
+                                "? " +
+                                (missing ? "Também serão traduzidos os segmentos em falta. " : "") +
+                                "As edições manuais e aprovações serão mantidas.",
+                            )
+                          )
+                            start("translate", false);
+                        }}
+                      >
+                        Voltar a traduzir rascunhos
+                      </button>
+                    )}
+                  </div>
                 )}
+                <div className="task-secondary">
+                  {!reader && (
+                    <>
+                      <button
+                        className="text-action"
+                        disabled={locked}
+                        onClick={() =>
+                          void writing(async () => {
+                            validator.current = "";
+                            await refresh();
+                            setPanel("verify");
+                          })
+                        }
+                      >
+                        Ver avisos e divergências
+                      </button>
+                      <button
+                        className="text-action"
+                        disabled={!!running || locked}
+                        onClick={() => void writing(async () => setPanel("undo"))}
+                      >
+                        <Icon name="undo" />{" "}
+                        {doc.mode === "review" ? "Anular revisão…" : "Anular tradução ou revisão…"}
+                      </button>
+                    </>
+                  )}
+                </div>
                 {customRange && !validRange && (
                   <p className="scope-help" role="status">
                     Escolhe um intervalo entre 1 e {segments.length}, pela ordem do documento.
                   </p>
                 )}
-                {!reader && !running && missing > 0 && (
-                  <p className="scope-help" id="scope-review-help">
-                    {missing === 1
-                      ? "Falta traduzir 1 segmento"
-                      : "Faltam traduzir " + missing + " segmentos"}{" "}
-                    para poderes rever{" "}
-                    {section
-                      ? "esta secção"
-                      : customRange
-                        ? "este intervalo"
-                        : "o documento inteiro"}
-                    .
+                {!reader &&
+                  !running &&
+                  !!missing &&
+                  (doc.mode === "review" || initialPage === "reviews") && (
+                    <p className="scope-help">
+                      Para rever, preenche as traduções em falta ou escolhe uma secção ou um
+                      intervalo já traduzido.
+                    </p>
+                  )}
+                {!!scopeProgress.total && !unapproved && (
+                  <p className="scope-help">
+                    {scoped.length === segments.length
+                      ? "Todos os segmentos estão aprovados."
+                      : "Seleção aprovada."}
                   </p>
                 )}
               </div>
+            )}
+            {download && panel !== "export" && (
+              <Notice onClose={() => setExportId("")}>
+                <a className="download" href={"/api/exports/" + download.id}>
+                  <Icon name="download" />
+                  Descarregar {download.filename}
+                </a>
+              </Notice>
             )}
             {latestTask && (
               <JobProgress
@@ -1179,25 +1180,31 @@ export function Editor({
             )}
             {ready && (
               <>
+                <div className="editor-topbar-anchor" />
                 <div ref={toolbarRef} className="editor-topbar">
                   <div className="editor-toolbar">
-                    <div className="filters" aria-label="Filtrar segmentos">
+                    <select
+                      className="segment-filter"
+                      aria-label="Filtrar segmentos"
+                      value={filter}
+                      onChange={(e) => selectFilter(e.target.value as Filter)}
+                    >
                       {filterOptions.map(([key, title, n]) => (
-                        <button
+                        <option
                           key={key}
-                          aria-pressed={filter === key}
-                          onClick={() => selectFilter(key)}
+                          value={key}
+                          disabled={!n && key !== "all" && key !== filter}
                         >
-                          {title}
-                          {key !== "all" && <small> · {n}</small>}
-                        </button>
+                          {title} · {n}
+                        </option>
                       ))}
-                    </div>
+                    </select>
                     <Search
                       value={query}
                       onChange={(q) => {
                         setPinnedId("");
                         setQuery(q);
+                        showResults();
                       }}
                       label={
                         section
@@ -1207,19 +1214,40 @@ export function Editor({
                             : "Pesquisar no documento"
                       }
                     />
+                    {(filter !== "all" || query) && (
+                      <button
+                        className="text-action"
+                        onClick={() => {
+                          setQuery("");
+                          selectFilter("all");
+                        }}
+                      >
+                        Limpar filtros
+                      </button>
+                    )}
+                    {!!scopeProgress.suggestions && (
+                      <button
+                        className="button"
+                        onClick={() => {
+                          setQuery("");
+                          selectFilter("suggestions", scoped, true);
+                        }}
+                      >
+                        {scopeProgress.suggestions === 1
+                          ? "Ver 1 sugestão"
+                          : "Ver " + scopeProgress.suggestions + " sugestões"}
+                      </button>
+                    )}
                     <div className="progress-cell">
                       <span>
-                        {currentCount} de {scopeProgress.total}{" "}
-                        {showProgress ? "aprovados" : "traduzidos"}
+                        {scopeProgress.translated}/{scopeProgress.total} traduzidos ·{" "}
+                        {scopeProgress.approved} aprovados · {scopeProgress.translated - unreviewed}{" "}
+                        revistos pela IA
                       </span>
-                      <small>
-                        {scoped.length - unreviewed} versões revistas pela IA ·{" "}
-                        {scopeProgress.approved} aprovadas
-                      </small>
                       <Meter
-                        value={currentCount}
+                        value={scopeProgress.translated}
                         total={scopeProgress.total}
-                        label="Progresso editorial"
+                        label="Segmentos traduzidos"
                       />
                     </div>
                   </div>
@@ -1244,10 +1272,6 @@ export function Editor({
                       <button onClick={() => setPanel("history")}>
                         <Icon name="history" />
                         Histórico
-                      </button>
-                      <button onClick={() => setPanel("options")}>
-                        <Icon name="settings" />
-                        Opções
                       </button>
                     </div>
                   </div>
@@ -1274,10 +1298,12 @@ export function Editor({
                     showMemory={() => setPanel("memory")}
                     excerptNotice={excerptNotice?.id === b.id ? excerptNotice.text : ""}
                     docx={doc.format === "docx"}
+                    approve={active?.id === b.id && canApprove ? approve : undefined}
+                    advance={hasNextApproval}
                     saveExcerpt={() => openExcerpt(b.id)}
                   />
                 ))}
-                {!visible.length && (
+                {!visible.length && (!customRange || validRange) && (
                   <div className="empty">
                     {segments.length
                       ? "Nenhum segmento corresponde a esta seleção."
@@ -1317,23 +1343,84 @@ export function Editor({
                     </button>
                   </nav>
                 )}
-                <footer className={"editor-footer" + (canApprove ? " can-approve" : "")}>
-                  <div>
-                    <span className="muted">
-                      {active ? "Segmento " + activeNumber + " de " + progress.total : ""}
-                    </span>
-                    <span role="status">{message}</span>
-                  </div>
-                  {!reader && active && (
-                    <button
-                      className="button primary"
-                      disabled={!canApprove}
-                      aria-keyshortcuts="Control+Enter Meta+Enter"
-                      onClick={approve}
-                    >
-                      Aprovar e avançar <kbd>⌘ / Ctrl ↵</kbd>
-                    </button>
+                <footer className="editor-footer">
+                  <div role="status">{message}</div>
+                  {active && (
+                    <nav aria-label="Navegar nos segmentos" className="segment-nav">
+                      <button
+                        className="icon-btn"
+                        aria-label="Segmento anterior"
+                        title="Segmento anterior"
+                        disabled={visibleIndex <= 0}
+                        onClick={() => choose(visible[visibleIndex - 1].id, true)}
+                      >
+                        <Icon name="back" />
+                      </button>
+                      <form
+                        key={activeNumber}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const n = Number(new FormData(e.currentTarget).get("number"));
+                          const block = segments[n - 1];
+                          if (!block) return;
+                          if (!scoped.includes(block)) {
+                            if (
+                              !window.confirm(
+                                "O segmento fica fora da seleção. Passar a trabalhar no documento inteiro?",
+                              )
+                            ) {
+                              e.currentTarget.reset();
+                              return;
+                            }
+                            setSectionId("");
+                          }
+                          if (!visible.includes(block)) {
+                            setQuery("");
+                            setFilter("all");
+                          }
+                          if (active.id === block.id)
+                            document
+                              .getElementById("segment-" + block.id)
+                              ?.scrollIntoView({ block: "center" });
+                          else choose(block.id, true);
+                        }}
+                      >
+                        <label>
+                          Segmento{" "}
+                          <input
+                            name="number"
+                            aria-label="Número do segmento"
+                            type="number"
+                            inputMode="numeric"
+                            min={1}
+                            max={segments.length}
+                            defaultValue={activeNumber}
+                            required
+                          />{" "}
+                          de {progress.total}
+                        </label>
+                        <button className="text-action">Ir</button>
+                      </form>
+                      <button
+                        className="icon-btn"
+                        aria-label="Segmento seguinte"
+                        title="Segmento seguinte"
+                        disabled={visibleIndex >= visible.length - 1}
+                        onClick={() => choose(visible[visibleIndex + 1].id, true)}
+                      >
+                        <Icon name="arrow" />
+                      </button>
+                    </nav>
                   )}
+                  <button
+                    className="text-action"
+                    onClick={() => {
+                      window.scrollTo(0, 0);
+                      document.getElementById("content")?.focus({ preventScroll: true });
+                    }}
+                  >
+                    Topo
+                  </button>
                 </footer>
               </>
             )}
@@ -1376,19 +1463,9 @@ export function Editor({
               As edições e aprovações são preservadas. A revisão começa quando a seleção estiver
               preenchida.
             </p>
-            <label>
-              Modelo de tradução
-              <input
-                value={model}
-                placeholder="Predefinição do projeto"
-                onChange={(e) => setModel(e.target.value)}
-              />
-            </label>
-            <ThinkingSelect value={thinking} onChange={setThinking} />
             <PipelineOptions
-              model={model}
-              {...pipeline}
-              change={(v) => setPipeline((p) => ({ ...p, ...v }))}
+              sample={sample}
+              change={setSample}
               summary={
                 (section?.title ||
                   (customRange ? "Segmentos " + from + "–" + to : "Documento inteiro")) +
@@ -1429,10 +1506,9 @@ export function Editor({
               export: reader ? "Versões disponíveis" : "Exportar documento",
               history: "Histórico de alterações",
               reading: "Leitura corrida",
-              verify: "Verificar documento",
+              verify: "Avisos e divergências",
               glossary: "Glossário do projeto",
               memory: "Memória de tradução",
-              options: "Opções do editor",
             }[panel]
           }
           onClose={() => setPanel(null)}
@@ -1443,30 +1519,20 @@ export function Editor({
             </Notice>
           )}
           {panel === "reading" && (
-            <div className="continuous-reading" lang={doc.target_lang || project.target_lang}>
-              {scoped.map((b) => {
-                const text =
-                  plainDocumentText(
-                    reader ? b.target : (drafts.draft(b.id)?.value ?? b.target),
-                    doc.format === "docx",
-                  ) || "Por traduzir";
-                return (
-                  <article key={b.id}>
-                    {b.meta?.heading ? <h3>{text}</h3> : <p className="prose">{text}</p>}
-                    <button
-                      className="text-action"
-                      onClick={() => {
-                        setPanel(null);
-                        choose(b.id, true);
-                        setPinnedId(b.id);
-                      }}
-                    >
-                      Voltar ao segmento {numbers.get(b.id)}
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
+            <Reading
+              blocks={doc.blocks || []}
+              scope={scoped}
+              format={doc.format}
+              language={doc.target_lang || project.target_lang}
+              size={textSize}
+              numbers={numbers}
+              target={(b) => (reader ? b.target : (drafts.draft(b.id)?.value ?? b.target))}
+              open={(id) => {
+                setPanel(null);
+                choose(id, true);
+                setPinnedId(id);
+              }}
+            />
           )}
           {panel === "verify" && (
             <div className="stack">
@@ -1545,11 +1611,16 @@ export function Editor({
               doc={doc}
               project={project}
               progress={progress}
+              download={download}
               reader={reader}
               warnings={warnings}
               versions={versions}
-              running={running}
-              failed={failed}
+              running={
+                latestExport && ["running", "queued"].includes(latestExport.status)
+                  ? latestExport
+                  : undefined
+              }
+              failed={latestExport?.status === "failed" ? latestExport : undefined}
               busy={locked || drafts.pending}
               formatValue={formatValue}
               setFormat={setFormat}
@@ -1643,71 +1714,6 @@ export function Editor({
                 />
               )}
             </>
-          )}
-          {panel === "options" && (
-            <div className="stack">
-              <label>
-                Tamanho do texto
-                <select
-                  value={textSize}
-                  onChange={(e) => {
-                    setTextSize(e.target.value);
-                    storeValue(sizeKey, e.target.value);
-                  }}
-                >
-                  <option value="normal">Normal</option>
-                  <option value="large">Grande</option>
-                  <option value="larger">Muito grande</option>
-                </select>
-              </label>
-              {!reader && (
-                <>
-                  <label className="stack-label">
-                    Modelo de tradução
-                    <input
-                      value={model}
-                      placeholder={project.model || "Padrão do servidor"}
-                      list="available-models"
-                      onChange={(e) => setModel(e.target.value)}
-                    />
-                    {modelError && <span role="alert">{modelError}</span>}
-                    <datalist id="available-models">
-                      {models.map((m) => (
-                        <option key={m}>{m}</option>
-                      ))}
-                    </datalist>
-                  </label>
-                  <label className="stack-label">
-                    Modelo de revisão
-                    <input
-                      list="available-models"
-                      placeholder={
-                        project.review_model || project.model || "Predefinição do servidor"
-                      }
-                      value={pipeline.reviewModel}
-                      onChange={(e) => setPipeline({ ...pipeline, reviewModel: e.target.value })}
-                    />
-                  </label>
-                </>
-              )}
-              {!reader &&
-                doc.mode === "translation" &&
-                scoped.some(
-                  (b) => b.target.trim() && b.status !== "approved" && b.status !== "edited",
-                ) && (
-                  <button
-                    className="button"
-                    disabled={locked || !!running || !ready}
-                    onClick={() => {
-                      setPanel(null);
-                      start("translate", false);
-                    }}
-                  >
-                    Voltar a traduzir rascunhos{" "}
-                    {section ? "desta secção" : customRange ? "deste intervalo" : "do documento"}
-                  </button>
-                )}
-            </div>
           )}
         </Modal>
       )}

@@ -18,6 +18,7 @@ export function ExportSheet({
   reader,
   warnings,
   versions,
+  download,
   running,
   failed,
   busy,
@@ -34,6 +35,7 @@ export function ExportSheet({
   reader: boolean;
   warnings: number;
   versions: Version[];
+  download?: Version;
   running?: Job;
   failed?: Job;
   busy: boolean;
@@ -45,7 +47,7 @@ export function ExportSheet({
   openBlock?: (id: string) => void;
 }) {
   const [removed, setRemoved] = useState("");
-  const first = doc.blockers?.[0];
+  const first = doc.blockers?.find((b) => b.block_id);
   const locked = doc.status !== "ready" || busy || running?.kind === "export";
   const draftBlocked = doc.blockers?.some((b) => ["empty", "structure", "anchor"].includes(b.code));
   const lang = doc.target_lang || project.target_lang;
@@ -54,9 +56,18 @@ export function ExportSheet({
   return (
     <div className="stack">
       <h3>{doc.name}</h3>
+      {download && (
+        <Notice>
+          <a className="button primary" href={"/api/exports/" + download.id}>
+            <Icon name="download" />
+            Descarregar {download.filename}
+          </a>
+        </Notice>
+      )}
       {!reader && (
         <>
           <div className="export-checks">
+            <strong>Documento inteiro</strong>
             <p>
               {progress.translated} de {progress.total} segmentos traduzidos
             </p>
@@ -80,7 +91,9 @@ export function ExportSheet({
                   openFilter("suggestions");
                 }}
               >
-                {progress.suggestions} sugestões por decidir
+                {progress.suggestions === 1
+                  ? "1 sugestão por decidir"
+                  : progress.suggestions + " sugestões por decidir"}
               </button>
             )}
             {!!warnings && (
@@ -90,35 +103,39 @@ export function ExportSheet({
                   openFilter("warnings");
                 }}
               >
-                {warnings} segmentos com avisos
+                {warnings === 1 ? "1 segmento com avisos" : warnings + " segmentos com avisos"}
               </button>
             )}
           </div>
-          <label>
-            Formato
-            <select value={formatValue} onChange={(e) => setFormat(e.target.value)}>
-              {["docx", "md", "txt"].map((f) => (
-                <option key={f} value={f}>
-                  {formatName(f)}
-                </option>
+          {!missing && (
+            <>
+              <label>
+                Formato
+                <select value={formatValue} onChange={(e) => setFormat(e.target.value)}>
+                  {["docx", "md", "txt"].map((f) => (
+                    <option key={f} value={f}>
+                      {formatName(f)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {doc.warnings?.map((warning, i) => (
+                <p key={i}>{warning}</p>
               ))}
-            </select>
-          </label>
-          {doc.warnings?.map((warning, i) => (
-            <p key={i}>{warning}</p>
-          ))}
-          {doc.format !== formatValue && (
-            <p>
-              A conversão pode perder estilos, ligações, notas e outros elementos do formato
-              original. Confere a cópia antes da entrega.
-            </p>
+              {doc.format !== formatValue && (
+                <p>
+                  A conversão pode perder estilos, ligações, notas e outros elementos do formato
+                  original. Confere a cópia antes da entrega.
+                </p>
+              )}
+              <label>
+                Nome do rascunho
+                <output>{exportName(doc, lang, formatValue, true)}</output>
+              </label>
+            </>
           )}
-          <label>
-            Nome do rascunho
-            <output>{exportName(doc, lang, formatValue, true)}</output>
-          </label>
           {doc.pair_reason && <p>Confirma as línguas antes da entrega final.</p>}
-          {first && (
+          {first && !missing && (
             <button className="text-action" onClick={() => openBlock?.(first.block_id)}>
               Abrir primeiro impedimento · {first.message}
             </button>
@@ -137,18 +154,24 @@ export function ExportSheet({
           ) : (
             <>
               <button
-                className="button"
+                className={unapproved || first || doc.pair_reason ? "button primary" : "button"}
                 disabled={locked || draftBlocked}
                 onClick={() => onExport("draft")}
               >
                 Exportar rascunho
               </button>
+              {unapproved > 0 && (
+                <p className="muted">
+                  Para exportar a versão final, aprova todos os segmentos e resolve os avisos que
+                  impedem a entrega.
+                </p>
+              )}
               <label>
                 Nome da versão final<output>{exportName(doc, lang, formatValue, false)}</output>
               </label>
               <button
-                className="button primary"
-                disabled={locked || !!unapproved || !!first || !!doc.pair_reason}
+                className={unapproved || first || doc.pair_reason ? "button" : "button primary"}
+                disabled={locked || !!unapproved || !!doc.blockers?.length || !!doc.pair_reason}
                 onClick={() => onExport("final")}
               >
                 Exportar versão final
@@ -164,13 +187,20 @@ export function ExportSheet({
       {versions.map((v) => (
         <div className="trash-row" key={v.id}>
           <div>
-            <a className="download" href={"/api/exports/" + v.id}>
-              <Icon name="download" />
-              <span>
-                {v.filename}
+            {v.id === download?.id ? (
+              <>
+                <strong>{v.filename}</strong>
                 <small>{timeLabel(v.created)}</small>
-              </span>
-            </a>
+              </>
+            ) : (
+              <a className="download" href={"/api/exports/" + v.id}>
+                <Icon name="download" />
+                <span>
+                  Descarregar {v.filename}
+                  <small>{timeLabel(v.created)}</small>
+                </span>
+              </a>
+            )}
             {v.summary ? (
               <details>
                 <summary>

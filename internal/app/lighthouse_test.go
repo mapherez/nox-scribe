@@ -32,7 +32,7 @@ func TestLighthouseRoundTrip(t *testing.T) {
 	for i, pair := range fixes {
 		expected[i-1] = strings.Replace(expected[i-1], pair[0], pair[1], 1)
 	}
-	if _, err := s.db.Exec(`UPDATE projects SET model='translator',review_model='reviewer',context='Usar português europeu contemporâneo. Nas instruções ao leitor, usar tu. Manter as variáveis entre chavetas. As frases pertencem a uma visita a um farol.' WHERE id='p';
+	if _, err := s.db.Exec(`UPDATE projects SET model='legacy',review_model='legacy-review',context='Usar português europeu contemporâneo. Nas instruções ao leitor, usar tu. Manter as variáveis entre chavetas. As frases pertencem a uma visita a um farol.' WHERE id='p';
  INSERT INTO glossaries VALUES('g','Terms','owner',1);
  INSERT INTO project_glossaries VALUES('p','g');
  INSERT INTO glossary_terms(id,glossary_id,source,target,mode,source_lang,target_lang) VALUES('t','g','file','ficheiro','mandatory','en','pt-PT');`); err != nil {
@@ -40,6 +40,13 @@ func TestLighthouseRoundTrip(t *testing.T) {
 	}
 	var calls atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Error("wrong key")
+		}
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"translator"},{"id":"reviewer"}]}`))
+			return
+		}
 		var body struct {
 			Model    string
 			Messages []struct{ Content string }
@@ -71,12 +78,13 @@ func TestLighthouseRoundTrip(t *testing.T) {
 	}))
 	defer mock.Close()
 	t.Setenv("NOX_SCRIBE_DATA_DIR", s.dataDir)
-	t.Setenv("OMLX_BASE_URL", mock.URL+"/v1")
-	t.Setenv("OMLX_API_KEY", "fixture")
+	if w := editorialRequest(s.setWorkspaceSettings, "", `{"base_url":"`+mock.URL+`/v1/","api_key":"fixture","model":"translator","review_model":"reviewer"}`); w.Code != 204 {
+		t.Fatal(w.Code, w.Body.String())
+	}
 	upload := func(mode, target string) string {
 		var buf bytes.Buffer
 		writer := multipart.NewWriter(&buf)
-		for k, v := range map[string]string{"name": "Farol", "source_text": original, "target_text": target, "mode": mode, "format": "txt", "start": map[bool]string{true: "true", false: "false"}[mode == "translation"], "pipeline": "true"} {
+		for k, v := range map[string]string{"name": "Farol", "source_text": original, "target_text": target, "mode": mode, "format": "txt", "start": map[bool]string{true: "true", false: "false"}[mode == "translation"], "pipeline": "true", "review_model": "old-reviewer"} {
 			if err := writer.WriteField(k, v); err != nil {
 				t.Fatal(err)
 			}

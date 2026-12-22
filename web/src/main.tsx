@@ -173,19 +173,27 @@ function App() {
     });
     return () => cancelAnimationFrame(frame);
   }, [docs, docId, restore]);
-  const logout = (choose = false) => {
+  const logout = () => {
     void (async () => {
       try {
         if (guard.current && !(await guard.current())) return;
         await request("/api/logout", "POST");
-        location.assign(choose ? "/auth/nox/start?account=choose" : "/");
+        location.replace("/");
       } catch (e) {
         setError((e as Error).message);
       }
     })();
   };
+  useEffect(() => {
+    if (!trashMessage) return;
+    const timeout = setTimeout(() => setTrashMessage(""), 8000);
+    return () => clearTimeout(timeout);
+  }, [trashMessage, trashRevision]);
   const active = currentDestination(projectId, docId, page);
   const project = projects.find((p) => p.id === projectId);
+  useEffect(() => {
+    if (projectId && page === "settings") void refresh().catch((e) => setError(e.message));
+  }, [projectId, page, refresh]);
   useEffect(() => {
     const labels = {
       home: "Início",
@@ -262,7 +270,16 @@ function App() {
             </Notice>
           </div>
         )}
-        {project && docId ? (
+        {page === "new-translation" || page === "new-review" ? (
+          <NewWork
+            key={page}
+            selected={projectId || undefined}
+            mode={page === "new-review" ? "review" : "translation"}
+            projects={projects}
+            navigate={navigate}
+            intake={intake}
+          />
+        ) : project && docId ? (
           <Editor
             key={user.Subject + ":" + docId}
             user={user}
@@ -291,16 +308,9 @@ function App() {
               Ver projetos
             </button>
           </div>
-        ) : page === "new-translation" || page === "new-review" ? (
-          <NewWork
-            key={page}
-            mode={page === "new-review" ? "review" : "translation"}
-            projects={projects}
-            navigate={navigate}
-            intake={intake}
-          />
         ) : active === "translations" || active === "reviews" ? (
           <WorkQueue
+            refresh={refresh}
             key={active}
             mode={active === "reviews" ? "review" : "translation"}
             projects={projects}
@@ -313,11 +323,12 @@ function App() {
         ) : active === "people" ? (
           <People user={user} projects={projects} />
         ) : active === "settings" ? (
-          <Settings user={user} logout={logout} />
+          <Settings user={user} logout={logout} guard={guard} />
         ) : active === "glossaries" || active === "memories" ? (
           <Resources key={active} kind={active} setError={setError} projects={projects} />
         ) : (
           <Home
+            key={active}
             user={user}
             projects={projects}
             docs={docs}

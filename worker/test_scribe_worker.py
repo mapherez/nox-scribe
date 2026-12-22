@@ -59,6 +59,8 @@ def frame(delta=None, finish=None):
 
 def setup_database(db):
     db.executescript("""
+        CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO config VALUES('default_model','mock');
         CREATE TABLE projects(id TEXT, kind TEXT, context TEXT, tone TEXT, audience TEXT, source_lang TEXT, target_lang TEXT,address TEXT DEFAULT '',spelling TEXT DEFAULT '');
         CREATE TABLE documents(id TEXT PRIMARY KEY, project_id TEXT, name TEXT, format TEXT, mode TEXT, source_file TEXT, target_file TEXT, blocks TEXT, warnings TEXT, status TEXT);
         CREATE TABLE jobs(id TEXT PRIMARY KEY, project_id TEXT, document_id TEXT, kind TEXT, status TEXT, progress INTEGER, total INTEGER, error TEXT, model TEXT, options TEXT, created INTEGER, updated INTEGER);
@@ -130,6 +132,9 @@ class WorkerTests(unittest.TestCase):
                     "OMLX_API_KEY": "test-key",
                 },
             )
+        )
+        self.check_model = self.enterContext(
+            patch.object(omlx.LocalModel, "check_available", autospec=True)
         )
         self.http = self.enterContext(
             patch.object(
@@ -530,7 +535,7 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("Private", data)
         self.assertNotIn("privada", data)
         self.assertNotIn("test-key", data)
-        self.assertEqual(json.loads(data)["prompt_version"], 2)
+        self.assertEqual(json.loads(data)["prompt_version"], 3)
         self.assertFalse(json.loads(data)["parameters_confirmed"])
 
     def test_live_approval_and_table_context(self):
@@ -572,12 +577,15 @@ class WorkerTests(unittest.TestCase):
         blocks[4].update(target="Escrito.", status="edited")
         blocks[6].update(target="Aprovado.", status="approved")
         self.db.execute("UPDATE documents SET blocks=?", (json.dumps(blocks),))
+        self.db.execute(
+            "INSERT INTO config VALUES('review_model','old-review'),('review_thinking','off')"
+        )
         options = dict(
             missing_only=True,
             selection=["b2", "b4", "b6"],
-            review_model="second",
+            review_model="old",
             pipeline=True,
-            review_thinking=False,
+            review_thinking=True,
         )
         self.db.execute(
             "UPDATE jobs SET options=? WHERE id='j2'", (json.dumps(options),)
@@ -605,6 +613,7 @@ class WorkerTests(unittest.TestCase):
             ).fetchone()[0],
             1,
         )
+        self.db.execute("UPDATE config SET value='second' WHERE key='review_model'")
         self.db.close()
         self.db = worker.connect()
         worker.run_once(self.db)
@@ -845,6 +854,10 @@ class WorkerTests(unittest.TestCase):
         self.db.execute("UPDATE documents SET status='ready'")
 
     def queue_review(self, source, target, thinking=True):
+        self.db.execute(
+            "INSERT INTO config VALUES('review_thinking',?)",
+            ("on" if thinking else "off",),
+        )
         self.add_document(mode="review", source=source, target=target)
         self.assertTrue(worker.run_once(self.db))
         self.confirm_pairs()
@@ -1037,8 +1050,19 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(
                 payload["chat_template_kwargs"], {"enable_thinking": False}
             )
-            part = json.loads(payload["messages"][-1]["content"])["text"]
+            data = json.loads(payload["messages"][-1]["content"])
+            part = data["text"]
             attempts.append(part)
+            if len(attempts) == 2:
+                self.assertNotIn("earlier", data["context"])
+                self.assertEqual(data["context"]["previous"], "prior")
+                self.assertEqual(data["context"]["next"], "following")
+            if len(attempts) == 3:
+                self.assertEqual(data["context"]["previous"], "prior")
+                self.assertEqual(data["context"]["next"], "<b>Two.</b>")
+            if len(attempts) == 4:
+                self.assertEqual(data["context"]["previous"], "<b>One.</b>")
+                self.assertEqual(data["context"]["next"], "following")
             if len(attempts) == 1:
                 details = {
                     "error": {
@@ -1061,8 +1085,14 @@ class WorkerTests(unittest.TestCase):
 
         self.http.side_effect = completion
         translated = worker.translate_text(
-            "mock",
-            {"source_language": "en", "target_language": "pt", "previous": "prior"},
+            omlx.job_settings(self.db, False, {}),
+            {
+                "source_language": "en",
+                "target_language": "pt",
+                "previous": "prior",
+                "next": "following",
+                "earlier": "opening",
+            },
             "<b>One. Two.</b>",
             rich_text=True,
             cancelled=lambda: False,
@@ -1215,9 +1245,14 @@ class WorkerTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.http.side_effect = [reply]
                 with self.assertRaises(ValueError):
-                    worker.chat("mock", "Translate", "Hello")
+                    worker.chat(
+                        omlx.job_settings(self.db, False, {}), "Translate", "Hello"
+                    )
 
     def test_scoped_streams_publish_only_translation_and_commit_each_segment(self):
+        self.db.execute(
+            "INSERT INTO config VALUES('thinking','off'),('review_thinking','on')"
+        )
         self.queue_translation("Outside.\n\nOne.\n\nTwo.\n\nEnd.")
         scope = {"id": "b2", "last_id": "b4", "title": "Parte central"}
         self.db.execute(
@@ -1363,7 +1398,67 @@ class WorkerTests(unittest.TestCase):
                 self.db.execute("SELECT COUNT(*) FROM changes").fetchone()[0], 0
             )
 
-    def test_restart_resumes_original_scope_and_thinking_after_last_commit(self):
+    def test_legacy_task_without_global_selection_does_not_send_text(self):
+        self.queue_translation("Private")
+        self.db.execute("DELETE FROM config WHERE key='default_model'")
+        worker.run_once(self.db)
+        self.check_model.assert_not_called()
+        self.http.assert_not_called()
+        status, error = self.db.execute(
+            "SELECT status,error FROM jobs WHERE id='j2'"
+        ).fetchone()
+        self.assertEqual(status, "failed")
+        self.assertIn("Definições", error)
+
+    def test_server_model_substitutions_do_not_commit_text(self):
+        self.queue_translation("Hello")
+        for reply in (
+            io.BytesIO(
+                b'{"model":"other","choices":[{"message":{"content":"wrong"}}]}'
+            ),
+            EventStream(dict(frame({"content": "wrong"}, "stop"), model="other")),
+        ):
+            self.db.execute("UPDATE jobs SET status='queued' WHERE id='j2'")
+            self.http.side_effect = [reply]
+            worker.run_once(self.db)
+            status, error = self.db.execute(
+                "SELECT status,error FROM jobs WHERE id='j2'"
+            ).fetchone()
+            self.assertEqual(status, "failed")
+            self.assertIn("modelo diferente", error)
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM changes").fetchone()[0], 0
+            )
+
+    def test_model_and_connection_are_stable_across_segments(self):
+        self.queue_translation("One.\n\nTwo.")
+
+        def reply(request, timeout):
+            self.assertEqual(json.loads(request.data)["model"], "mock")
+            self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+            self.assertEqual(
+                request.full_url, "http://127.0.0.1:8000/v1/chat/completions"
+            )
+            if self.http.call_count == 1:
+                self.db.execute(
+                    "UPDATE config SET value='new' WHERE key='default_model'"
+                )
+                self.db.execute(
+                    "INSERT INTO config VALUES('omlx_base_url','http://localhost:9000/v1'),('omlx_api_key','new-key')"
+                )
+                return openai_reply("Um.")
+            return openai_reply("Dois.")
+
+        self.http.side_effect = reply
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(
+            self.db.execute("SELECT status FROM jobs WHERE id='j2'").fetchone()[0],
+            "done",
+        )
+
+    def test_restart_resumes_original_scope_with_current_global_settings(self):
+        self.db.execute("INSERT INTO config VALUES('thinking','on')")
         self.queue_translation("Outside.\n\nOne.\n\nTwo.")
         self.db.execute(
             "UPDATE jobs SET options=? WHERE id='j2'",
@@ -1383,10 +1478,15 @@ class WorkerTests(unittest.TestCase):
             self.db.execute("SELECT progress FROM jobs WHERE id='j2'").fetchone()[0], 1
         )
         self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+        self.db.execute("UPDATE config SET value='chosen' WHERE key='default_model'")
+        self.db.execute("UPDATE config SET value='off' WHERE key='thinking'")
+        self.db.close()
+        self.db = worker.connect()
         self.http.side_effect = [openai_reply("Dois.")]
         worker.run_once(self.db)
         req = json.loads(self.http.call_args.args[0].data)
-        self.assertTrue(req["chat_template_kwargs"]["enable_thinking"])
+        self.assertFalse(req["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(req["model"], "chosen")
         self.assertEqual(json.loads(req["messages"][-1]["content"])["text"], "Two.")
         self.assertEqual(
             tuple(
@@ -1403,6 +1503,200 @@ class WorkerTests(unittest.TestCase):
             ],
             ["b2", "b4"],
         )
+
+    def test_wrapped_prose_preserves_layout_and_actual_prompt(self):
+        self.queue_translation(
+            "The old lighthouse was\r\nclosed for the winter.\r\n\r\nWe left."
+        )
+        self.http.side_effect = [
+            openai_reply("O velho farol estava fechado no inverno."),
+            openai_reply("Fomos embora."),
+        ]
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 2)
+        first = json.loads(
+            json.loads(self.http.call_args_list[0].args[0].data)["messages"][1][
+                "content"
+            ]
+        )
+        self.assertEqual(first["text"], "The old lighthouse was closed for the winter.")
+        self.assertEqual(first["context"]["next"], "We left.")
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(
+            worker.render_text(blocks),
+            "O velho farol estava\r\nfechado no inverno.\r\n\r\nFomos embora.",
+        )
+
+    def test_paragraph_context_and_joint_markdown_translation(self):
+        self.add_document(
+            source="# Doors\n\nOutside.\n\nAda came in.\n\nShe **found** the [key](secret.url) again.\n\nIt was rusty.\n\nShe left.\n\n# Next\n\nUnrelated."
+        )
+        self.db.execute("UPDATE documents SET format='md'")
+        worker.run_once(self.db)
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        ids = [
+            b["id"]
+            for b in blocks
+            if b["source"] in ("She", "found", "the", "key", "again.")
+        ]
+        self.assertEqual(len(ids), 5)
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock',?,2,2)",
+            (json.dumps({"selection": ids}),),
+        )
+        self.http.side_effect = [
+            openai_reply(
+                json.dumps({"spans": ["Ela", "encontrou", "a", "chave", "novamente."]})
+            )
+        ]
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 1)
+        data = json.loads(
+            json.loads(self.http.call_args.args[0].data)["messages"][1]["content"]
+        )
+        self.assertEqual(data["text"], "She found the key again.")
+        self.assertNotIn("secret.url", str(data))
+        ctx = data["context"]
+        self.assertEqual(ctx["section"], "Doors")
+        self.assertIn("Outside.", ctx["earlier"])
+        self.assertEqual(ctx["previous"], "Ada came in.")
+        self.assertEqual(ctx["next"], "It was rusty.")
+        self.assertEqual(ctx["later"], "She left.")
+        self.assertNotIn("Unrelated", str(data))
+        saved = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertIn(
+            "Ela **encontrou** a [chave](secret.url) novamente.",
+            worker.render_text(saved),
+        )
+        self.assertEqual([b["id"] for b in saved if b["status"] == "draft"], ids)
+
+    def test_invalid_span_alignment_cannot_write_partial_translation(self):
+        self.add_document(source="A **small** door.")
+        self.db.execute("UPDATE documents SET format='md'")
+        worker.run_once(self.db)
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)"
+        )
+        self.http.side_effect = [
+            openai_reply('{"spans":["Uma"]}'),
+            openai_reply('{"spans":["Uma","","porta."]}'),
+        ]
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 2)
+        status, error = self.db.execute(
+            "SELECT status,error FROM jobs WHERE id='j2'"
+        ).fetchone()
+        self.assertEqual(status, "failed")
+        self.assertIn("alinhar", error)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM changes").fetchone()[0], 0
+        )
+
+    def test_existing_docx_regions_translate_together_preserving_colour_and_spaces(
+        self,
+    ):
+        self.add_document()
+        source = self.root / "files" / "source.txt"
+        xml = f"""<w:document xmlns:w="{worker.NS["w"]}"><w:body><w:p>
+        <w:r><w:t xml:space="preserve">The </w:t></w:r>
+        <w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>door</w:t></w:r>
+        <w:r><w:t xml:space="preserve"> was open.</w:t></w:r></w:p></w:body></w:document>"""
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+        self.db.execute("UPDATE documents SET format='docx'")
+        worker.run_once(self.db)
+        self.db.execute(
+            "INSERT INTO jobs VALUES('j2','p','d','translate','queued',0,0,'','mock','{}',2,2)"
+        )
+        self.http.side_effect = [
+            openai_reply('{"spans":["A","porta","estava aberta."]}')
+        ]
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 1)
+        data = json.loads(
+            json.loads(self.http.call_args.args[0].data)["messages"][1]["content"]
+        )
+        self.assertEqual(data["text"], "The door was open.")
+        blocks = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        out = self.root / "result.docx"
+        worker.export_docx(source, blocks, out)
+        with zipfile.ZipFile(out) as archive:
+            root = worker.ET.fromstring(archive.read("word/document.xml"))
+            self.assertEqual(
+                "".join(t.text for t in root.iter(worker.W + "t")),
+                "A porta estava aberta.",
+            )
+            self.assertEqual(
+                root.find(".//w:color", worker.NS).get(worker.W + "val"), "FF0000"
+            )
+
+    def test_legacy_partial_selection_never_overwrites_approved_or_outside_text(self):
+        self.queue_translation("unused")
+        blocks = [
+            dict(
+                id="a",
+                source="The old",
+                target="A velha",
+                status="approved",
+                meta=dict(kind="text"),
+            ),
+            dict(
+                id="x",
+                source="\n",
+                target="\n",
+                status="protected",
+                meta=dict(kind="separator"),
+            ),
+            dict(
+                id="b",
+                source="door",
+                target="",
+                status="pending",
+                meta=dict(kind="text"),
+            ),
+            dict(
+                id="y",
+                source="\n",
+                target="\n",
+                status="protected",
+                meta=dict(kind="separator"),
+            ),
+            dict(
+                id="c",
+                source="was open.",
+                target="",
+                status="pending",
+                meta=dict(kind="text"),
+            ),
+        ]
+        self.db.execute("UPDATE documents SET blocks=?", (json.dumps(blocks),))
+        self.db.execute(
+            "UPDATE jobs SET options=? WHERE id='j2'",
+            (json.dumps({"selection": ["a", "b"]}),),
+        )
+        self.http.side_effect = [openai_reply("porta")]
+        worker.run_once(self.db)
+        data = json.loads(
+            json.loads(self.http.call_args.args[0].data)["messages"][1]["content"]
+        )
+        self.assertEqual(data["text"], "door")
+        self.assertEqual(data["context"]["previous"], "The old")
+        self.assertEqual(data["context"]["next"], "was open.")
+        self.assertEqual(data["context"]["approved"]["previous"], "A velha")
+        saved = json.loads(
+            self.db.execute("SELECT blocks FROM documents").fetchone()[0]
+        )
+        self.assertEqual(saved[0], blocks[0])
+        self.assertEqual(saved[-1], blocks[-1])
+        self.assertEqual(saved[2]["target"], "porta")
 
     def test_lossless_text_and_markdown(self):
         for fmt, raw, translations, expected in [
@@ -1645,7 +1939,12 @@ class WorkerTests(unittest.TestCase):
             ),
             patch.object(urllib.request, "build_opener", side_effect=fake_build_opener),
         ):
-            result = worker.chat("local-model", "translate", "Hello")
+            self.db.execute(
+                "UPDATE config SET value='local-model' WHERE key='default_model'"
+            )
+            result = worker.chat(
+                omlx.job_settings(self.db, False, {}), "translate", "Hello"
+            )
         self.assertEqual(result, "Olá")
         self.assertEqual(
             seen["request"].full_url, "http://127.0.0.1:8000/v1/chat/completions"

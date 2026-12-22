@@ -1,8 +1,16 @@
 import { DeleteItem } from "./Trash";
 import { useEffect, useState, type FormEvent } from "react";
 import { request } from "./api";
-import { Icon, MemoryPagination, Modal, Notice, Search, type EntriesPage } from "./ui";
-import { languagePattern, language, type Named, type Term, type Project } from "./workspace";
+import {
+  LanguageField,
+  Icon,
+  MemoryPagination,
+  Modal,
+  Notice,
+  Search,
+  type EntriesPage,
+} from "./ui";
+import { language, type Named, type Term, type Project } from "./workspace";
 type Example = { document: string; number: number; source: string; target: string };
 type Entry = Term & { source_lang?: string; target_lang?: string };
 export function Resources({
@@ -106,6 +114,9 @@ export function Resources({
             .filter(Boolean),
         });
       }
+      setQuery("");
+      setPage(1);
+      setSelectedTerm("");
       setDialog(null);
       setRevision((x) => x + 1);
     } catch (err) {
@@ -338,26 +349,16 @@ export function Resources({
                   Expressão original
                   <input name="source" required autoFocus />
                 </label>
-                <label>
-                  Língua de origem
-                  <input
-                    name="source_lang"
-                    pattern={languagePattern}
-                    required
-                    placeholder="en"
-                    defaultValue={project?.source_lang}
-                  />
-                </label>
-                <label>
-                  Língua de destino
-                  <input
-                    name="target_lang"
-                    pattern={languagePattern}
-                    required
-                    placeholder="pt-PT"
-                    defaultValue={project?.target_lang}
-                  />
-                </label>
+                <LanguageField
+                  label="Língua de origem"
+                  name="source_lang"
+                  initial={project?.source_lang}
+                />
+                <LanguageField
+                  label="Língua de destino"
+                  name="target_lang"
+                  initial={project?.target_lang}
+                />
                 <label>
                   Regra
                   <select value={rule} onChange={(e) => setRule(e.target.value)}>

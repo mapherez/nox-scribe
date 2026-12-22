@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -169,5 +170,80 @@ func TestPurgeRetriesFileCleanupAfterRestart(t *testing.T) {
 	var n int
 	if err = db.QueryRow("SELECT count(*) FROM pending_file_removals").Scan(&n); err != nil || n != 0 {
 		t.Fatal(n, err)
+	}
+}
+
+func TestEmptyTrashSnapshotAndPermissions(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &server{db: db, dataDir: dir}
+	owner := principal{Owner: true, Subject: "owner"}
+	editor := principal{Subject: "editor"}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO projects(id,name,kind,source_lang,target_lang,created) VALUES('p','Livro','general','en','pt',1),('private','Outro','general','en','pt',1);
+ INSERT INTO members VALUES('p','editor@test','editor','editor');
+ WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<300)
+ INSERT INTO documents(id,project_id,name,format,mode,source_file,status,created)
+ SELECT 'd'||n,'p','Livro '||n,'txt','translation','','ready',1 FROM seq;
+ INSERT INTO documents(id,project_id,name,format,mode,source_file,status,created) VALUES('hidden','private','Outro','txt','translation','','ready',1);
+ INSERT INTO trash SELECT 'document',id,name,project_id,'',1 FROM documents;
+ INSERT INTO trash_contents SELECT kind,id,kind,id FROM trash;
+ INSERT INTO documents(id,project_id,name,format,mode,source_file,status,created) VALUES('live','p','Ativo','txt','translation','','ready',1);`)
+	file := filepath.Join(dir, "files", "original.txt")
+	if err := os.WriteFile(file, []byte("sample"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exec("UPDATE documents SET source_file=? WHERE id='d1'", file)
+	snapshot := func(p principal, n int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.listTrash(w, httptest.NewRequest("GET", "/api/trash", nil), p)
+		var entries []trashItem
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &entries) != nil || len(entries) != n || w.Header().Get("ETag") == "" {
+			t.Fatalf("expected %d, got %d (%d)", n, len(entries), w.Code)
+		}
+		return w.Header().Get("ETag")
+	}
+	empty := func(p principal, token string, want int) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"snapshot": token})
+		w := httptest.NewRecorder()
+		s.emptyTrash(w, httptest.NewRequest("DELETE", "/api/trash", bytes.NewReader(raw)), p)
+		if w.Code != want {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	empty(editor, "", 400)
+	empty(editor, snapshot(owner, 301), 409)
+	stale := snapshot(editor, 300)
+	exec(bumpTrashVersion)
+	empty(editor, stale, 409)
+	token := snapshot(editor, 300)
+	exec("CREATE TRIGGER reject_batch BEFORE DELETE ON documents WHEN OLD.id='d50' BEGIN SELECT RAISE(ABORT,'rollback'); END")
+	empty(editor, token, 500)
+	if _, err = os.Stat(file); err != nil {
+		t.Fatal(err)
+	}
+	snapshot(editor, 300)
+	exec("DROP TRIGGER reject_batch")
+	empty(editor, token, 204)
+	snapshot(editor, 0)
+	if _, err = os.Stat(file); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	empty(owner, snapshot(owner, 1), 204)
+	snapshot(owner, 0)
+	var id string
+	if err = db.QueryRow("SELECT group_concat(id) FROM documents").Scan(&id); err != nil || id != "live" {
+		t.Fatal(id, err)
 	}
 }

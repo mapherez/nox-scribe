@@ -266,7 +266,7 @@ func TestQueuedExport(t *testing.T) {
 
 func TestConfirmLegacyPair(t *testing.T) {
 	s := deliveryServer(t)
-	if _, err := s.db.Exec("DELETE FROM trash WHERE id='trash'"); err != nil {
+	if _, err := s.db.Exec("INSERT INTO config VALUES('default_model','selected'); DELETE FROM trash WHERE id='trash'"); err != nil {
 		t.Fatal(err)
 	}
 	var revision int

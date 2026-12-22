@@ -35,33 +35,105 @@ const bumpTrashVersion = "INSERT INTO config(key,value) VALUES('trash_version','
 
 func (s *server) trashRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/trash", s.protected(s.listTrash))
+	m.HandleFunc("DELETE /api/trash", s.protected(s.emptyTrash))
 	for _, method := range []string{"GET", "POST", "DELETE"} {
 		m.HandleFunc(method+" /api/trash/{kind}/{item}", s.protected(s.changeTrash))
 	}
 	m.HandleFunc("POST /api/trash/{kind}/{item}/restore", s.protected(s.changeTrash))
 }
-func (s *server) listTrash(w http.ResponseWriter, r *http.Request, p principal) {
-	rows, err := s.db.Query("SELECT c.kind,c.id,c.name,c.created FROM trash c WHERE NOT "+covered+" AND "+permission+" ORDER BY c.created DESC,c.rowid DESC", p.Owner, p.Subject, p.Email, p.Subject)
+
+const visibleTrash = " FROM trash c WHERE NOT " + covered + " AND " + permission
+
+// Bind confirmation to the visible roots, including their deletion generation.
+// A restore followed by another deletion must invalidate an old confirmation.
+func trashSnapshot(tx *sql.Tx, p principal) ([]trashItem, string, error) {
+	var version string
+	if err := tx.QueryRow("SELECT COALESCE((SELECT value FROM config WHERE key='trash_version'),'0')").Scan(&version); err != nil {
+		return nil, "", err
+	}
+	rows, err := tx.Query("SELECT c.kind,c.id,c.name,c.created"+visibleTrash+" ORDER BY c.created DESC,c.rowid DESC", p.Owner, p.Subject, p.Email, p.Subject)
 	if err != nil {
-		dbError(w, err)
-		return
+		return nil, "", err
 	}
 	defer rows.Close()
 	items := []trashItem{}
 	for rows.Next() {
 		var i trashItem
 		if err = rows.Scan(&i.Kind, &i.ID, &i.Name, &i.Created); err != nil {
-			dbError(w, err)
-			return
+			return nil, "", err
 		}
 		items = append(items, i)
 	}
 	if err = rows.Err(); err != nil {
+		return nil, "", err
+	}
+	raw, err := json.Marshal(items)
+	return items, `"` + tokenHash(version+"|"+string(raw)) + `"`, err
+}
+
+func (s *server) listTrash(w http.ResponseWriter, r *http.Request, p principal) {
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
 		dbError(w, err)
 		return
 	}
+	defer tx.Rollback()
+	items, snapshot, err := trashSnapshot(tx, p)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("ETag", snapshot)
 	writeJSON(w, 200, items)
 }
+
+func (s *server) emptyTrash(w http.ResponseWriter, r *http.Request, p principal) {
+	var input struct {
+		Snapshot string `json:"snapshot"`
+	}
+	if decode(r, &input) != nil || input.Snapshot == "" {
+		writeError(w, 400, "Confirma o conteúdo do Lixo antes de apagar.")
+		return
+	}
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	items, snapshot, err := trashSnapshot(tx, p)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if len(items) == 0 || input.Snapshot != snapshot {
+		writeError(w, 409, "O conteúdo do Lixo mudou. Confere a lista atualizada antes de voltar a apagar.")
+		return
+	}
+	err = purgeItems(tx, "SELECT c.kind,c.id"+visibleTrash, p.Owner, p.Subject, p.Email, p.Subject)
+	if err == nil {
+		_, err = tx.Exec(bumpTrashVersion)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	s.finishPurge(w)
+}
+
+func (s *server) finishPurge(w http.ResponseWriter) {
+	if err := s.cleanRemovedFiles(); err != nil {
+		log.Printf("file cleanup pending: %v", err)
+		writeJSON(w, 202, map[string]string{"message": "Eliminação concluída. A limpeza dos ficheiros continua pendente."})
+		return
+	}
+	w.WriteHeader(204)
+}
+
 func (s *server) changeTrash(w http.ResponseWriter, r *http.Request, p principal) {
 	i := trashItem{Kind: r.PathValue("kind"), ID: r.PathValue("item")}
 	tx, err := s.db.BeginTx(r.Context(), nil)
@@ -106,7 +178,7 @@ func (s *server) changeTrash(w http.ResponseWriter, r *http.Request, p principal
 	case restore:
 		_, err = tx.Exec("DELETE FROM trash WHERE kind=? AND id=?", i.Kind, i.ID)
 	case purge:
-		err = purgeItem(tx, i)
+		err = purgeItems(tx, "SELECT ?,?", i.Kind, i.ID)
 	default:
 		_, err = tx.Exec("INSERT INTO trash VALUES(?,?,?,?,?,?)", i.Kind, i.ID, i.Name, project, owner, time.Now().Unix())
 		if err == nil {
@@ -134,11 +206,8 @@ func (s *server) changeTrash(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	if purge {
-		if err = s.cleanRemovedFiles(); err != nil {
-			log.Printf("file cleanup pending: %v", err)
-			writeJSON(w, 202, map[string]string{"message": "Item eliminado. A limpeza dos ficheiros continua pendente."})
-			return
-		}
+		s.finishPurge(w)
+		return
 	}
 	w.WriteHeader(204)
 }
@@ -213,7 +282,7 @@ func (i *trashItem) loadImpact(tx *sql.Tx) error {
 }
 
 // Keep the deletion set stable while cascades remove child rows and nested trash records.
-func purgeItem(tx *sql.Tx, i trashItem) error {
+func purgeItems(tx *sql.Tx, roots string, args ...any) error {
 	_, err := tx.Exec("CREATE TEMP TABLE IF NOT EXISTS purge_set(kind TEXT,id TEXT,PRIMARY KEY(kind,id))")
 	if err != nil {
 		return err
@@ -221,7 +290,7 @@ func purgeItem(tx *sql.Tx, i trashItem) error {
 	if _, err = tx.Exec("DELETE FROM purge_set"); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO purge_set SELECT kind,id FROM trash_contents WHERE root_kind=? AND root_id=?", i.Kind, i.ID); err != nil {
+	if _, err = tx.Exec("INSERT OR IGNORE INTO purge_set SELECT kind,id FROM trash_contents WHERE (root_kind,root_id) IN ("+roots+")", args...); err != nil {
 		return err
 	}
 	for _, q := range []string{

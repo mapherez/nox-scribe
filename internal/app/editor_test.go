@@ -202,13 +202,13 @@ func TestCombinedImportIsDurableBeforeTheEditorOpens(t *testing.T) {
 	}
 	defer db.Close()
 	s := &server{db: db, dataDir: dir}
-	if _, err = db.Exec("INSERT INTO projects(id,name,kind,source_lang,target_lang,model,created) VALUES('p','Atlas','general','en','pt','test-model',1)"); err != nil {
+	if _, err = db.Exec("INSERT INTO projects(id,name,kind,source_lang,target_lang,model,created) VALUES('p','Atlas','general','en','pt','old',1); INSERT INTO config VALUES('default_model','test-model'),('thinking','off'),('review_thinking','off')"); err != nil {
 		t.Fatal(err)
 	}
 	for _, sample := range []struct{ mode, start, expected string }{{"translation", "true", "translate"}, {"review", "true", "review"}, {"translation", "false", ""}} {
 		var body bytes.Buffer
 		form := multipart.NewWriter(&body)
-		for key, val := range map[string]string{"source_text": "Hello", "target_text": "Olá", "mode": sample.mode, "format": "txt", "start": sample.start, "enable_thinking": "false"} {
+		for key, val := range map[string]string{"source_text": "Hello", "target_text": "Olá", "mode": sample.mode, "format": "txt", "start": sample.start, "enable_thinking": "true"} {
 			if err = form.WriteField(key, val); err != nil {
 				t.Fatal(err)
 			}
@@ -253,7 +253,7 @@ func TestScopedJobsUseTheEditorOutlineAndKeepExportsDocumentWide(t *testing.T) {
 	s := &server{db: db}
 	owner := principal{Owner: true}
 	for _, q := range []string{
-		"INSERT INTO projects(id,name,kind,source_lang,target_lang,model,created) VALUES('p','Livro','general','en','pt','test',1)",
+		"INSERT INTO projects(id,name,kind,source_lang,target_lang,model,created) VALUES('p','Livro','general','en','pt','old',1); INSERT INTO config VALUES('default_model','test'),('thinking','on'),('review_thinking','off')",
 		"INSERT INTO documents(id,project_id,name,format,mode,source_file,status,created) VALUES('d','p','Livro','md','translation','','ready',1)",
 	} {
 		if _, err = db.Exec(q); err != nil {

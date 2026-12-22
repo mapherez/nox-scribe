@@ -6,16 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"time"
 )
 
-// All requests are constructed here. The browser can choose a model, never a
-// destination, credential, or prompt for the diagnostic.
 type modelDiagnostic struct {
+	settings      modelSettings
 	API           bool   `json:"api"`
 	Reachable     bool   `json:"reachable"`
 	Authenticated bool   `json:"authenticated"`
@@ -25,15 +22,7 @@ type modelDiagnostic struct {
 }
 
 func (d *modelDiagnostic) call(r *http.Request, path string, payload any, result any) error {
-	base := strings.TrimRight(env("OMLX_BASE_URL", "http://host.docker.internal:8000/v1"), "/")
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme != "http" || !inSet(u.Hostname(), "host.docker.internal", "localhost", "127.0.0.1") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("Confere o endereço local do oMLX e o caminho /v1.")
-	}
-	key := os.Getenv("OMLX_API_KEY")
-	if key == "" && u.Hostname() == "host.docker.internal" {
-		return errors.New("Configura a chave local do oMLX.")
-	}
+	base, key := d.settings.BaseURL, d.settings.key
 	var body io.Reader
 	method := "GET"
 	if payload != nil {
@@ -59,7 +48,7 @@ func (d *modelDiagnostic) call(r *http.Request, path string, payload any, result
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode == 401 || res.StatusCode == 403 {
 		d.Authenticated = false
-		return errors.New("O oMLX recusou a chave. Confere OMLX_API_KEY.")
+		return errors.New("O oMLX recusou a chave. Confere a chave de API nas Definições.")
 	}
 	if res.StatusCode != 200 {
 		msg := strings.ToLower(string(raw))
@@ -94,15 +83,30 @@ func (d *modelDiagnostic) models(r *http.Request) ([]string, error) {
 		return nil, errors.New("A resposta não inclui a lista de modelos.")
 	}
 	models := []string{}
+	seen := make(map[string]bool)
 	for _, entry := range result.Data {
-		if entry.ID != "" {
+		if entry.ID != "" && len(entry.ID) <= 512 && strings.TrimSpace(entry.ID) == entry.ID && entry.ID != d.settings.key && !seen[entry.ID] {
+			seen[entry.ID] = true
 			models = append(models, entry.ID)
 		}
 	}
 	return models, nil
 }
 func (s *server) listModels(w http.ResponseWriter, r *http.Request, p principal) {
-	var d modelDiagnostic
+	if !p.Owner {
+		writeError(w, 403, "Só o proprietário pode consultar os modelos.")
+		return
+	}
+	var input connectionInput
+	if r.Method == "POST" && (decode(r, &input) != nil || input.BaseURL == "") {
+		writeError(w, 400, "Indica o URL da API local.")
+		return
+	}
+	c, ok := s.connection(w, input)
+	if !ok {
+		return
+	}
+	d := modelDiagnostic{settings: c}
 	models, err := d.models(r)
 	if err != nil {
 		writeError(w, 503, err.Error())
@@ -116,13 +120,18 @@ func (s *server) testModel(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	var input struct {
+		connectionInput
 		Model string `json:"model"`
 	}
 	if decode(r, &input) != nil || strings.TrimSpace(input.Model) == "" || len(input.Model) > 512 {
 		writeError(w, 400, "Escolhe um modelo para testar.")
 		return
 	}
-	d := modelDiagnostic{API: true}
+	c, ok := s.connection(w, input.connectionInput)
+	if !ok {
+		return
+	}
+	d := modelDiagnostic{API: true, settings: c}
 	models, err := d.models(r)
 	if err != nil {
 		d.Message = err.Error()
@@ -131,6 +140,7 @@ func (s *server) testModel(w http.ResponseWriter, r *http.Request, p principal) 
 	} else {
 		d.Available = true
 		var answer struct {
+			Model   string
 			Choices []struct {
 				Finish  string `json:"finish_reason"`
 				Message struct {
@@ -142,6 +152,8 @@ func (s *server) testModel(w http.ResponseWriter, r *http.Request, p principal) 
 		payload := map[string]any{"model": input.Model, "stream": false, "max_tokens": 64, "messages": []map[string]string{{"role": "user", "content": "Responde apenas OK."}}}
 		if err = d.call(r, "/chat/completions", payload, &answer); err != nil {
 			d.Message = err.Error()
+		} else if answer.Model != "" && answer.Model != input.Model {
+			d.Message = "O servidor respondeu com um modelo diferente. Confere a configuração do servidor local."
 		} else if len(answer.Choices) == 0 || answer.Choices[0].Message.Refusal != "" || answer.Choices[0].Finish != "stop" || strings.TrimSpace(answer.Choices[0].Message.Content) == "" {
 			d.Message = "Geração recusada, interrompida ou vazia. Confere os limites do modelo."
 		} else {

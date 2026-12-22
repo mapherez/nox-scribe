@@ -1,4 +1,6 @@
+import type { LeaveGuard } from "./Editor";
 import { useEffect, useState, type FormEvent } from "react";
+import { ModelSettings } from "./ModelSettings";
 import { request } from "./api";
 import { Icon, Modal, Notice, Search } from "./ui";
 import {
@@ -292,93 +294,23 @@ export function People({ user, projects }: { user: User; projects: Project[] }) 
   );
 }
 
-export function Settings({ user, logout }: { user: User; logout: (choose?: boolean) => void }) {
+export function Settings({
+  user,
+  logout,
+  guard,
+}: {
+  guard: LeaveGuard;
+  user: User;
+  logout: () => void;
+}) {
   const key = readingSizeKey(user.Subject);
   const [size, setSize] = useState(() => readStored<string>(key) || "normal");
-  const [model, setModel] = useState("");
-  const [reviewModel, setReviewModel] = useState("");
-  const [diagnostic, setDiagnostic] = useState<{
-    api: boolean;
-    reachable: boolean;
-    authenticated: boolean;
-    available: boolean;
-    generation: boolean;
-    message: string;
-  } | null>(null);
-  async function testConnection(value: string) {
-    setBusy(true);
-    setError("");
-    setMessage("");
-    setDiagnostic(null);
-    try {
-      setDiagnostic(
-        await request("/api/models/test", "POST", {
-          model: value.trim() || defaults?.server_model,
-        }),
-      );
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  const [defaults, setDefaults] = useState<{
-    model: string;
-    server_model: string;
-    review_model?: string;
-  } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    if (!user.Owner) return;
-    let live = true;
-    request<{ model: string; server_model: string; review_model?: string }>("/api/settings")
-      .then((data) => {
-        if (live) {
-          setDefaults(data);
-          setModel(data.model);
-          setReviewModel(data.review_model || "");
-        }
-      })
-      .catch((e) => {
-        if (live) setError(e.message);
-      });
-    return () => {
-      live = false;
-    };
-  }, [user.Owner, retry]);
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    if (!defaults || busy) return;
-    setBusy(true);
-    setError("");
-    setMessage("");
-    try {
-      await request("/api/settings", "PATCH", {
-        model: model.trim(),
-        review_model: reviewModel.trim(),
-      });
-      setDefaults({ ...defaults, model: model.trim(), review_model: reviewModel.trim() });
-      setModel(model.trim());
-      setMessage("Modelo predefinido guardado.");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
   return (
     <>
       <header className="page-head">
         <h1>Definições</h1>
       </header>
-      {error && (
-        <Notice error onClose={() => setError("")}>
-          {error}
-        </Notice>
-      )}
       {message && <Notice onClose={() => setMessage("")}>{message}</Notice>}
       <div className="preferences">
         <section>
@@ -395,10 +327,7 @@ export function Settings({ user, logout }: { user: User; logout: (choose?: boole
               </small>
             </div>
             <div className="actions">
-              <button className="button" onClick={() => logout(true)}>
-                Mudar de conta
-              </button>
-              <button className="button" onClick={() => logout()}>
+              <button className="button" onClick={logout}>
                 Sair
               </button>
             </div>
@@ -425,100 +354,7 @@ export function Settings({ user, logout }: { user: User; logout: (choose?: boole
             </select>
           </label>
         </section>
-        {user.Owner && (
-          <section>
-            <div>
-              <h2>Tradução e revisão</h2>
-              <p className="muted">Predefinição para projetos sem modelo próprio</p>
-            </div>
-            {defaults ? (
-              <form className="stack" onSubmit={save}>
-                <label>
-                  Modelo predefinido
-                  <input
-                    value={model}
-                    placeholder={defaults.server_model || "ID do modelo"}
-                    onChange={(e) => setModel(e.target.value)}
-                  />
-                </label>
-                <label>
-                  Modelo de revisão
-                  <input
-                    value={reviewModel}
-                    onChange={(e) => setReviewModel(e.target.value)}
-                    placeholder="Herdar o modelo principal"
-                  />
-                </label>
-                <small>O teste envia um pedido sintético ao oMLX local, sem documentos.</small>
-                <div className="actions">
-                  <button
-                    type="button"
-                    className="button"
-                    disabled={busy}
-                    onClick={() => void testConnection(model)}
-                  >
-                    Testar ligação
-                  </button>
-                  {reviewModel && (
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={busy}
-                      onClick={() => void testConnection(reviewModel)}
-                    >
-                      Testar revisor
-                    </button>
-                  )}
-                </div>
-                {diagnostic && (
-                  <div role="status">
-                    <p>{diagnostic.message}</p>
-                    <small>
-                      {[
-                        ["API da aplicação", diagnostic.api],
-                        ["Servidor", diagnostic.reachable],
-                        ["Autenticação", diagnostic.authenticated],
-                        ["Modelo", diagnostic.available],
-                        ["Geração", diagnostic.generation],
-                      ]
-                        .map(([label, ok]) => label + " · " + (ok ? "OK" : "por confirmar"))
-                        .join(" / ")}
-                    </small>
-                  </div>
-                )}
-                <small>
-                  {defaults.server_model
-                    ? "Com o campo vazio, é usado o modelo do servidor · " + defaults.server_model
-                    : "Indica o ID do modelo disponibilizado pelo servidor."}
-                </small>
-                <div>
-                  <button
-                    className="button"
-                    disabled={
-                      busy ||
-                      (model.trim() === defaults.model &&
-                        reviewModel.trim() === (defaults.review_model || ""))
-                    }
-                  >
-                    Guardar modelo
-                  </button>
-                </div>
-              </form>
-            ) : error ? (
-              <button
-                className="button"
-                onClick={() => {
-                  setError("");
-                  setRetry((n) => n + 1);
-                }}
-              >
-                Tentar novamente
-              </button>
-            ) : (
-              <p role="status">A abrir definições…</p>
-            )}
-          </section>
-        )}
+        {user.Owner && <ModelSettings guard={guard} />}
       </div>
     </>
   );

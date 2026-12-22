@@ -36,7 +36,15 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { readStored, routeHref, storeValue, type Navigate, type User } from "./workspace";
+import {
+  language,
+  languagePattern,
+  readStored,
+  routeHref,
+  storeValue,
+  type Navigate,
+  type User,
+} from "./workspace";
 const icons = {
   home: House,
   folder: Folder,
@@ -405,6 +413,127 @@ export function MemoryPagination({
       )}
     </nav>
   );
+}
+const languages = [
+  "pt-PT",
+  "pt-BR",
+  "en",
+  "en-GB",
+  "en-US",
+  "es",
+  "es-MX",
+  "fr",
+  "de",
+  "it",
+  "nl",
+  "pl",
+  "ro",
+  "el",
+  "sv",
+  "da",
+  "fi",
+  "no",
+  "cs",
+  "hu",
+  "uk",
+  "ru",
+  "tr",
+  "ar",
+  "he",
+  "hi",
+  "zh-Hans",
+  "zh-Hant",
+  "ja",
+  "ko",
+  "ca",
+  "gl",
+].sort((a, b) => language(a).localeCompare(language(b), "pt-PT"));
+
+export function LanguageField({
+  label,
+  name,
+  initial = "",
+  disabled,
+  onChange,
+}: {
+  label: string;
+  name: "source_lang" | "target_lang";
+  initial?: string;
+  disabled?: boolean;
+  onChange?: (code: string) => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const [other, setOther] = useState(!!initial && !languages.includes(initial));
+  function update(code: string) {
+    setValue(code);
+    onChange?.(code);
+  }
+  return (
+    <div className="stack-label">
+      <label>
+        {label}
+        <select
+          required
+          disabled={disabled}
+          name={other ? undefined : name}
+          value={other ? "custom" : value}
+          onChange={(e) => {
+            const custom = e.target.value === "custom";
+            setOther(custom);
+            update(custom ? "" : e.target.value);
+          }}
+        >
+          <option value="" disabled>
+            Escolher língua
+          </option>
+          {languages.map((code) => (
+            <option key={code} value={code}>
+              {language(code)}
+            </option>
+          ))}
+          <option value="custom">Outra língua…</option>
+        </select>
+      </label>
+      {other && (
+        <label>
+          Código da língua
+          <input
+            required
+            disabled={disabled}
+            name={name}
+            pattern={languagePattern}
+            placeholder="Ex. fr-CA"
+            title="Indica um código de língua, por exemplo fr-CA."
+            value={value}
+            onChange={(e) => update(e.target.value)}
+          />
+          {value && <small>{language(value)}</small>}
+        </label>
+      )}
+    </div>
+  );
+}
+
+export function useUnsavedChanges(
+  guard: { current: (() => Promise<boolean>) | null },
+  dirty: boolean,
+  saving = false,
+) {
+  useEffect(() => {
+    if (!dirty && !saving) return;
+    const leave = async () =>
+      !saving && window.confirm("Tens alterações por guardar. Queres sair e perdê-las?");
+    guard.current = leave;
+    const before = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", before);
+    return () => {
+      window.removeEventListener("beforeunload", before);
+      if (guard.current === leave) guard.current = null;
+    };
+  }, [guard, dirty, saving]);
 }
 export function Search({
   value,

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import { request } from "./api";
+import { request, readIfChanged } from "./api";
 import { Icon, Modal, Notice, Search } from "./ui";
 import { timeLabel } from "./workspace";
 
@@ -186,6 +186,8 @@ export function DeleteItem({
 }
 
 export function Trash({ refresh }: { refresh: () => Promise<void> }) {
+  const [snapshot, setSnapshot] = useState("");
+  const [confirmAll, setConfirmAll] = useState(false);
   const [items, setItems] = useState<Item[] | null>(null),
     [error, setError] = useState(""),
     [revision, setRevision] = useState(0),
@@ -195,9 +197,12 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
   const feedback = useContext(TrashFeedback);
   useEffect(() => {
     let live = true;
-    request<Item[]>("/api/trash")
+    readIfChanged<Item[]>("/api/trash", "")
       .then((v) => {
-        if (live) setItems(v);
+        if (live && v) {
+          setItems(v.value);
+          setSnapshot(v.etag);
+        }
       })
       .catch((e) => {
         if (live) setError(e.message);
@@ -207,9 +212,29 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
     };
   }, [revision]);
   const update = () => {
+    setSnapshot("");
     setRevision((v) => v + 1);
     void refresh().catch((e) => setError(e.message));
   };
+  async function empty() {
+    if (busy || !snapshot) return;
+    setError("");
+    setBusy("all");
+    try {
+      const result = await request<{ message?: string } | undefined>("/api/trash", "DELETE", {
+        snapshot,
+      });
+      feedback(result?.message || "Lixo esvaziado.");
+      setItems([]);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy("");
+      setConfirmAll(false);
+      setQuery("");
+      update();
+    }
+  }
   async function restore(i: Item) {
     setError("");
     setBusy(endpoint(i));
@@ -230,6 +255,16 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
     <>
       <header className="page-head">
         <h1>Lixo</h1>
+        {!!items?.length && (
+          <button
+            className="button destructive"
+            disabled={!!busy || !snapshot}
+            onClick={() => setConfirmAll(true)}
+          >
+            <Icon name="trash" />
+            Apagar tudo
+          </button>
+        )}
         {!!items?.length && <Search value={query} onChange={setQuery} label="Pesquisar no Lixo" />}
       </header>
       {error && (
@@ -263,6 +298,30 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
               ? "Nenhum item corresponde à pesquisa."
               : "O Lixo está vazio."}
         </p>
+      )}
+      {confirmAll && items && (
+        <Modal
+          title="Apagar todo o Lixo?"
+          onClose={() => {
+            if (!busy) setConfirmAll(false);
+          }}
+        >
+          <div className="stack">
+            <p>
+              Vais apagar definitivamente {items.length === 1 ? "1 item" : items.length + " itens"}{" "}
+              do Lixo e os respetivos ficheiros. Esta ação é irreversível.
+            </p>
+            {visible?.length !== items.length && <p>Inclui os itens ocultos pela pesquisa.</p>}
+            <div className="actions">
+              <button className="button" disabled={!!busy} onClick={() => setConfirmAll(false)}>
+                Cancelar
+              </button>
+              <button className="button danger" disabled={!!busy} onClick={() => void empty()}>
+                {busy ? "A apagar…" : "Apagar tudo"}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
       {chosen && <Confirm item={chosen} permanent close={() => setChosen(null)} done={update} />}
     </>

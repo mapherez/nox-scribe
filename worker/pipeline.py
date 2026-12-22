@@ -73,8 +73,7 @@ def complete(db, item):
                         "selection": options["selection"],
                         "section": options.get("section"),
                     }
-                    if "review_thinking" in options:
-                        child["enable_thinking"] = options["review_thinking"]
+                    # A queued review selects its own global model when it runs.
                     db.execute(
                         """INSERT INTO jobs(id,project_id,document_id,kind,status,progress,total,error,model,options,created,updated)
                         VALUES(?,?,?,'review','queued',0,?,'',?,?,?,?)""",
@@ -83,7 +82,7 @@ def complete(db, item):
                             item["project_id"],
                             item["document_id"],
                             total,
-                            options["review_model"],
+                            "",
                             json.dumps(child),
                             now,
                             now,

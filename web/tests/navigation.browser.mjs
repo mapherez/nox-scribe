@@ -75,7 +75,14 @@ async function fixture(browser, owner = true, contextOptions = {}) {
     ...contextOptions,
   });
   const unexpected = [];
-  let model = "";
+  let settings = {
+    base_url: "http://host.docker.internal:8000/v1",
+    has_api_key: false,
+    model: "",
+    review_model: "",
+    thinking: "default",
+    review_thinking: "default",
+  };
   await context.route("**/*", async (route) => {
     const req = route.request(),
       url = new URL(req.url()),
@@ -119,15 +126,23 @@ async function fixture(browser, owner = true, contextOptions = {}) {
       if (path === "/api/settings") {
         assert(owner);
         if (method === "PATCH") {
-          model = req.postDataJSON().model;
+          const { api_key, ...data } = req.postDataJSON();
+          assert.equal(api_key, "synthetic");
+          settings = { ...data, has_api_key: true };
           return route.fulfill({ status: 204 });
         }
-        return route.fulfill({ json: { model, server_model: "modelo-editorial" } });
+        return route.fulfill({ json: settings });
+      }
+      if (path === "/api/models") {
+        assert(owner);
+        assert.equal(method, "POST");
+        const data = req.postDataJSON();
+        assert.equal(data.base_url, "http://host.docker.internal:8888/v1");
+        assert.equal(data.api_key, settings.has_api_key ? undefined : "synthetic");
+        return route.fulfill({ json: ["primeiro", "modelo-equipa", "revisor"] });
       }
       if (
-        ["/api/projects/atlas/terms", "/api/glossaries", "/api/memories", "/api/models"].includes(
-          path,
-        ) ||
+        ["/api/projects/atlas/terms", "/api/glossaries", "/api/memories"].includes(path) ||
         /^\/api\/documents\/(manual|report)\/(jobs|exports|history)$/.test(path)
       )
         return route.fulfill({ json: [] });
@@ -241,6 +256,219 @@ test("navigation remains usable across workspace, document and administration sc
     ],
   });
   t.after(() => browser.close());
+  await t.test(
+    "desktop home starts work, names languages and keeps the selected project",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const second = {
+          ...project,
+          id: "book",
+          name: "Romance",
+          source_lang: "fr",
+          target_lang: "en",
+        };
+        await page.route("**/api/projects", (route) => route.fulfill({ json: [project, second] }));
+        await page.goto(origin + "/");
+        await page.getByRole("link", { name: /Guia de instalação/ }).waitFor();
+        assert.equal(await page.getByRole("button", { name: /Eliminar/ }).count(), 0);
+        await page.getByRole("button", { name: "Novo projeto" }).click();
+        const dlg = page.getByRole("dialog");
+        await dlg.getByLabel("Língua de origem").selectOption("fr");
+        await dlg.getByLabel("Língua de destino").selectOption("custom");
+        await dlg.getByLabel("Código da língua").fill("fr-CA");
+        assert.deepEqual(
+          await dlg.locator("form").evaluate((form) => {
+            const data = new FormData(form);
+            return [data.get("source_lang"), data.get("target_lang")];
+          }),
+          ["fr", "fr-CA"],
+        );
+        await dlg.getByRole("button", { name: "Cancelar" }).click();
+        await follow(page, "Tradução");
+        await page.getByRole("combobox", { name: "Projeto", exact: true }).selectOption("book");
+        await page.getByRole("link", { name: "Nova tradução" }).click();
+        assert.equal(
+          await page.getByRole("combobox", { name: "Projeto", exact: true }).inputValue(),
+          "book",
+        );
+        await page.getByLabel("Original · escolher ficheiro").setInputFiles({
+          name: "Amostra.docx",
+          mimeType: "application/octet-stream",
+          buffer: Buffer.from("placeholder"),
+        });
+        await page.getByRole("button", { name: "Retirar ficheiro" }).click();
+        await page.getByLabel("Original em texto").fill("Bonjour");
+        assert.equal(await page.getByLabel("Nome do documento").inputValue(), "");
+        await page.getByRole("button", { name: "Voltar", exact: true }).click();
+        await page.goBack();
+        assert.equal(await page.getByLabel("Original em texto").inputValue(), "Bonjour");
+        page.once("dialog", (d) => d.accept());
+        await page.getByRole("button", { name: "Limpar formulário" }).click();
+        assert.equal(await page.getByLabel("Original em texto").inputValue(), "");
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test(
+    "desktop editor jumps between pages, filters translated work and keeps approval beside the text",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const blocks = Array.from({ length: 165 }, (_, i) => ({
+          id: "s" + i,
+          source: "Source " + i,
+          target: i < 160 ? "Texto " + i : "",
+          status: i < 160 ? "draft" : "pending",
+        }));
+        await page.route("**/api/documents/manual", (route) =>
+          route.fulfill({ json: { ...original, blocks } }),
+        );
+        const decisions = [];
+        await page.route("**/api/documents/manual/blocks/*", (route) => {
+          const id = route.request().url().split("/").at(-1);
+          const block = blocks.find((b) => b.id === id);
+          decisions.push([id, route.request().postDataJSON().action]);
+          block.status = "approved";
+          return route.fulfill({ json: block });
+        });
+        await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+        const number = page.getByLabel("Número do segmento");
+        await number.fill("126");
+        await number.press("Enter");
+        const row = page.locator("#segment-s125");
+        const approve = row.getByRole("button", { name: /Aprovar e avançar/ });
+        await approve.waitFor();
+        assert(
+          await approve.evaluate((el) => {
+            const b = el.getBoundingClientRect();
+            return (
+              b.top > document.querySelector(".editor-topbar").getBoundingClientRect().bottom &&
+              b.bottom <= document.querySelector(".editor-footer").getBoundingClientRect().top
+            );
+          }),
+        );
+        await page.getByRole("button", { name: "Segmento anterior" }).click();
+        await page.getByRole("button", { name: "Segmento seguinte" }).click();
+        await row.getByRole("textbox").press("Control+Enter");
+        await page.locator("#segment-s126 textarea").waitFor();
+        assert.deepEqual(decisions, [["s125", "approve"]]);
+        const search = page.getByRole("searchbox");
+        await search.fill("Source 15");
+        await page.waitForFunction(
+          () =>
+            document.querySelector(".segment")?.getBoundingClientRect().top >=
+            document.querySelector(".editor-topbar").getBoundingClientRect().bottom - 1,
+        );
+        await page.getByRole("button", { name: "Limpar filtros" }).click();
+        const filter = page.getByLabel("Filtrar segmentos");
+        assert.match(await filter.locator('option[value="pending"]').innerText(), /159/);
+        await filter.selectOption("missing");
+        assert.equal(await page.locator(".segment").count(), 5);
+        assert.equal(await page.getByRole("button", { name: /Aprovar/ }).count(), 0);
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test(
+    "desktop review selects only translated passages and asks before leaving the range",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        await page.goto(origin + "/?project=atlas&document=manual&page=reviews");
+        await page.getByRole("button", { name: "Selecionar segmento 1 para revisão" }).click();
+        assert.equal(await page.getByLabel("Do segmento", { exact: true }).inputValue(), "1");
+        assert.equal(await page.getByLabel("Até ao segmento").inputValue(), "1");
+        assert(await page.getByRole("button", { name: "Rever intervalo" }).isEnabled());
+        const number = page.getByLabel("Número do segmento");
+        page.once("dialog", (d) => d.dismiss());
+        await number.fill("2");
+        await number.press("Enter");
+        assert.equal(await page.getByLabel("Trabalhar em").inputValue(), "@range");
+        assert.equal(await number.inputValue(), "1");
+        await page.getByRole("button", { name: "Exportar", exact: true }).click();
+        await page.getByRole("button", { name: "Ver segmentos por traduzir" }).click();
+        assert.equal(await page.getByLabel("Filtrar segmentos").inputValue(), "missing");
+        assert.equal(await number.inputValue(), "2");
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test("desktop settings protect unsaved changes and offer a way back", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      await page.goto(origin + "/?project=atlas&page=settings");
+      await page.getByLabel("Tom", { exact: true }).fill("Formal");
+      page.once("dialog", (d) => d.dismiss());
+      await follow(page, "Início");
+      assert.equal(await page.getByLabel("Tom", { exact: true }).inputValue(), "Formal");
+      await page.getByRole("button", { name: "Descartar alterações" }).click();
+      assert.equal(await page.getByLabel("Tom", { exact: true }).inputValue(), "");
+      await follow(page, "Definições");
+      await page.getByLabel("Chave de API").fill("synthetic");
+      page.once("dialog", (d) => d.dismiss());
+      await follow(page, "Projetos");
+      await page.getByText("Alterações por guardar").waitFor();
+      await page.getByRole("button", { name: "Descartar alterações" }).click();
+      assert.equal(await page.getByLabel("Chave de API").inputValue(), "");
+      await follow(page, "Projetos");
+      await page.getByRole("heading", { level: 1, name: "Projetos" }).waitFor();
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+  await t.test("desktop first project can be created directly from an empty queue", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      let created;
+      await page.route("**/api/projects", (route) => {
+        if (route.request().method() === "POST") {
+          created = { ...project, ...route.request().postDataJSON() };
+          return route.fulfill({ status: 201, json: created });
+        }
+        return route.fulfill({ json: created ? [created] : [] });
+      });
+      await page.goto(origin + "/?page=translations");
+      await page.getByRole("button", { name: "Novo projeto" }).click();
+      await page.getByLabel("Nome do projeto").fill("Manual técnico");
+      await page.getByLabel("Língua de origem").selectOption("de");
+      await page.getByRole("button", { name: "Criar projeto" }).click();
+      await page.getByRole("heading", { name: "Manual técnico" }).waitFor();
+      assert.equal(created.source_lang, "de");
+      assert.equal(created.target_lang, "pt-PT");
+      await page.getByRole("button", { name: "Novo documento" }).click();
+      await page.getByLabel("Original em texto").waitFor();
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+  await t.test("desktop queue status filters persist on return and clear together", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      await page.goto(origin + "/?page=translations");
+      const status = page.getByRole("combobox", { name: "Estado" });
+      await status.selectOption("translated");
+      await page.getByText("Nenhum documento corresponde à pesquisa.").waitFor();
+      await status.selectOption("missing");
+      await page.getByRole("link", { name: /Guia de instalação/ }).click();
+      await page.getByRole("button", { name: "Traduzir documento" }).waitFor();
+      await page.goBack();
+      assert.equal(await status.inputValue(), "missing");
+      await page.getByRole("button", { name: "Limpar filtros" }).click();
+      assert.equal(await status.inputValue(), "");
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
   await t.test("external review waits for a verified one-to-one pairing", async () => {
     const { context, page, unexpected } = await fixture(browser);
     try {
@@ -284,6 +512,14 @@ test("navigation remains usable across workspace, document and administration sc
           blocks: [{ ...original.blocks[0], status: "approved" }],
         };
         const choices = [];
+        await page.route("**/api/documents/manual/exports", (route) =>
+          route.fulfill({
+            json:
+              choices.length === 2
+                ? [{ id: "export", filename: "Guia.docx", created: 1795824000, format: "docx" }]
+                : [],
+          }),
+        );
         await page.route("**/api/documents/manual", (route) => route.fulfill({ json: doc }));
         await page.route("**/api/documents/manual/jobs", (route) => {
           if (route.request().method() === "POST") {
@@ -303,6 +539,10 @@ test("navigation remains usable across workspace, document and administration sc
           ),
           page.getByRole("button", { name: "Exportar versão final" }).click(),
         ]);
+        const download = page
+          .getByRole("dialog")
+          .getByRole("link", { name: "Descarregar Guia.docx", exact: true });
+        assert.equal(await download.getAttribute("href"), "/api/exports/export");
         assert.deepEqual(choices, [
           ["draft", 7],
           ["final", 7],
@@ -366,12 +606,45 @@ test("navigation remains usable across workspace, document and administration sc
           await layout(page);
         }
         await page.getByLabel("Tamanho do texto no editor").selectOption("large");
-        const model = page.getByLabel("Modelo predefinido");
-        await model.fill("modelo-equipa");
-        await page.getByRole("button", { name: "Guardar modelo" }).click();
-        await page.getByText("Modelo predefinido guardado.").waitFor();
+        const model = page.getByRole("combobox", { name: "Modelo de tradução", exact: true });
+        const key = page.getByLabel("Chave de API");
+        const load = page.getByRole("button", { name: "Carregar modelos" });
+        const save = page.getByRole("button", { name: "Guardar configuração" });
+        await page.getByLabel("URL da API local").fill("http://host.docker.internal:8888/v1");
+        assert.equal(await model.count(), 0);
+        assert(await load.isDisabled());
+        await key.fill("synthetic");
+        await load.click();
+        assert.equal(await model.inputValue(), "");
+        assert(await save.isDisabled());
+        await model.selectOption("modelo-equipa");
+        await page
+          .getByRole("combobox", { name: "Modelo de revisão", exact: true })
+          .selectOption("revisor");
+        await page.getByLabel("Raciocínio na tradução").selectOption("off");
+        await layout(page);
+        await save.click();
+        await page.getByText("Configuração guardada para todos os projetos.").waitFor();
+        assert.equal(await key.inputValue(), "");
         await page.reload();
         assert.equal(await model.inputValue(), "modelo-equipa");
+        assert.equal(
+          await page.getByRole("combobox", { name: "Modelo de revisão", exact: true }).inputValue(),
+          "revisor",
+        );
+        assert.equal(await page.getByLabel("Raciocínio na tradução").inputValue(), "off");
+        await page.route("**/api/models", (route) => route.fulfill({ json: ["outro"] }));
+        await page.getByRole("button", { name: "Atualizar modelos" }).click();
+        await page.getByText(/Modelo indisponível/).waitFor();
+        assert(await save.isDisabled());
+        assert.equal(await model.inputValue(), "modelo-equipa");
+        await page.getByLabel("URL da API local").fill("http://localhost:9000/v1");
+        assert.equal(await model.count(), 0);
+        assert(await load.isDisabled());
+        page.once("dialog", (dialog) => dialog.dismiss());
+        await follow(page, "Tradução");
+        await page.getByText("Alterações por guardar").waitFor();
+        page.once("dialog", (dialog) => dialog.accept());
         await follow(page, "Tradução");
         await page.getByRole("link", { name: /Guia de instalação/ }).click();
         await page.getByRole("heading", { level: 1, name: "Guia de instalação" }).waitFor();
@@ -525,27 +798,32 @@ test("navigation remains usable across workspace, document and administration sc
         assert.equal(await scope.inputValue(), "a");
         assert.equal(await page.locator(".segment").count(), 2);
         await scope.selectOption("");
-        assert(await page.getByRole("button", { name: "Rever documento" }).isDisabled());
+        assert.equal(await page.getByRole("button", { name: "Rever documento" }).count(), 0);
         await scope.selectOption("b");
-        await page.getByText("Opções da tarefa", { exact: true }).click();
-        await thinking.selectOption("off");
+        assert.equal(await thinking.count(), 0);
+        assert.equal(await page.getByRole("button", { name: "Opções", exact: true }).count(), 0);
+        assert.equal(
+          await page.getByRole("combobox", { name: "Modelo de tradução", exact: true }).count(),
+          0,
+        );
         await page.getByRole("button", { name: "Rever esta secção" }).click();
         await page.getByText("A rever · Segmento 3").waitFor();
         assert.equal(posted[0].section_id, "b");
-        assert.equal(posted[0].enable_thinking, false);
+        assert.equal("enable_thinking" in posted[0], false);
         assert.equal(await page.locator(".job-preview").count(), 0);
         await page.getByRole("button", { name: "Cancelar tarefa" }).click();
         await page.getByText("Cancelada", { exact: true }).waitFor();
 
         await scope.selectOption("a");
-        await thinking.selectOption("on");
+
         await page.getByRole("button", { name: "Traduzir esta secção" }).click();
         await page.getByText("Detalhes da tarefa", { exact: true }).click();
         await page.locator(".job-preview p").getByText("Liga", { exact: true }).waitFor();
         job.preview = "Liga o cabo";
         await page.getByText("Liga o cabo", { exact: true }).waitFor();
         assert.equal(posted[1].section_id, "a");
-        assert.equal(posted[1].enable_thinking, true);
+        assert.equal("enable_thinking" in posted[1], false);
+        assert.equal("model" in posted[1], false);
         assert.equal(posted[1].missing_only, true);
         assert.equal(await page.locator("#segment-a1 .target-preview").innerText(), "Por traduzir");
         await capture(page, "traducao-por-seccao");
@@ -581,7 +859,7 @@ test("navigation remains usable across workspace, document and administration sc
     },
   );
   await t.test(
-    "import opens the section editor by default and submits thinking for an explicit full-document job",
+    "import opens the section editor by default and leaves model selection to the app",
     async () => {
       const { context, page, unexpected } = await fixture(browser);
       try {
@@ -606,22 +884,25 @@ test("navigation remains usable across workspace, document and administration sc
         await page.getByLabel("Original em texto").fill("An account.");
         await page.getByRole("textbox", { name: /tradução.*em texto/i }).fill("Uma conta.");
         await page.getByRole("radio", { name: "Rever o documento inteiro" }).check();
-        await page.getByRole("combobox", { name: "Thinking" }).selectOption("off");
+        assert.equal(await page.getByRole("combobox", { name: "Thinking" }).count(), 0);
         await page.getByRole("button", { name: "Importar e iniciar revisão" }).click();
         await page.getByRole("heading", { name: original.name }).waitFor();
         assert.equal(imports[1].start, "true");
         assert.equal(imports[1].mode, "review");
-        assert.equal(imports[1].enable_thinking, "false");
+        assert.equal("enable_thinking" in imports[1], false);
         await page.goto(origin + "/?page=new-translation");
         await page.getByLabel("Original em texto").fill("One.\n\nTwo.");
         await page.getByRole("radio", { name: "Traduzir e rever" }).check();
-        await page.getByLabel("Modelo de revisão").fill("revisor");
-        await page.getByLabel("Raciocínio na revisão").selectOption("off");
+        assert.equal(
+          await page.getByRole("combobox", { name: "Modelo de revisão", exact: true }).count(),
+          0,
+        );
+        assert.equal(await page.getByLabel("Raciocínio na revisão").count(), 0);
         await page.getByRole("button", { name: "Importar, traduzir e rever" }).click();
         await page.getByRole("heading", { name: original.name }).waitFor();
         assert.equal(imports[2].pipeline, "true");
-        assert.equal(imports[2].review_model, "revisor");
-        assert.equal(imports[2].review_thinking, "false");
+        assert.equal("review_model" in imports[2], false);
+        assert.equal("review_thinking" in imports[2], false);
         let requested;
         await page.route("**/api/documents/manual/jobs", (route) => {
           if (route.request().method() === "POST") {
@@ -632,17 +913,58 @@ test("navigation remains usable across workspace, document and administration sc
         });
         await page.getByRole("button", { name: "Traduzir e rever", exact: true }).click();
         const dialog = page.getByRole("dialog", { name: "Traduzir e rever" });
-        await dialog.getByLabel("Modelo de tradução").fill("m1");
-        await dialog.getByLabel("Modelo de revisão").fill("m2");
+        await dialog.waitFor();
+        assert.equal(await dialog.getByLabel("Modelo de tradução").count(), 0);
+        assert.equal(await dialog.getByLabel("Modelo de revisão").count(), 0);
         await dialog.getByLabel("Parar para avaliar", { exact: false }).check();
         await Promise.all([
           page.waitForResponse((r) => r.url().endsWith("/jobs") && r.request().method() === "POST"),
           dialog.getByRole("button", { name: "Iniciar tradução e revisão" }).click(),
         ]);
         assert.equal(requested.kind, "translate_review");
-        assert.equal(requested.model, "m1");
-        assert.equal(requested.review_model, "m2");
+        assert.equal("model" in requested, false);
+        assert.equal("review_model" in requested, false);
         assert.equal(requested.sample, true);
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test(
+    "bulk delete confirms all rows even with a search and allows cancellation",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const rows = Array.from({ length: 250 }, (_, i) => ({
+          kind: "document",
+          id: String(i),
+          name: "Livro " + i,
+          created: 1795824000,
+        }));
+        let calls = 0;
+        await page.route("**/api/trash", (route) => {
+          if (route.request().method() === "DELETE") {
+            assert.deepEqual(route.request().postDataJSON(), { snapshot: '"v1"' });
+            calls++;
+            return route.fulfill({ status: 204 });
+          }
+          return route.fulfill({ json: calls ? [] : rows, headers: { ETag: '"v1"' } });
+        });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.goto(origin + "/?page=trash");
+        await page.getByLabel("Pesquisar no Lixo").fill("Livro 249");
+        const open = page.locator(".page-head").getByRole("button", { name: "Apagar tudo" });
+        await open.click();
+        const dialog = page.getByRole("dialog");
+        await dialog.getByText(/250 itens/).waitFor();
+        await dialog.getByText(/ocultos/).waitFor();
+        await dialog.getByRole("button", { name: "Cancelar" }).click();
+        assert.equal(calls, 0);
+        await open.click();
+        await dialog.getByRole("button", { name: "Apagar tudo" }).click();
+        await page.getByText("O Lixo está vazio.").waitFor();
+        assert.equal(calls, 1);
         assert.deepEqual(unexpected, []);
       } finally {
         await context.close();
@@ -899,7 +1221,7 @@ test("navigation remains usable across workspace, document and administration sc
       });
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(origin + "/?project=atlas&document=manual&page=translations");
-      await page.getByText("Opções da tarefa", { exact: true }).click();
+      assert.equal(await page.getByText("Mais ações", { exact: true }).count(), 0);
       const open = page.getByRole("button", { name: "Anular tradução ou revisão…" });
       await open.click();
       const dlg = page.getByRole("dialog", { name: "Anular tradução ou revisão" });
@@ -1070,9 +1392,16 @@ test("navigation remains usable across workspace, document and administration sc
         await page.getByRole("button", { name: "Leitura corrida" }).click({ timeout: 3000 });
         const reading = page.getByRole("dialog", { name: "Leitura corrida" });
         await reading.getByText("Guia de instalação", { exact: true }).waitFor();
-        await reading
-          .getByRole("button", { name: "Voltar ao segmento 1", exact: true })
-          .press("Enter");
+        assert.equal(await reading.getByText(/Voltar ao segmento/).count(), 0);
+        const passage = reading.getByRole("link", { name: "Guia de instalação" });
+        assert.equal(await passage.getAttribute("title"), "Voltar ao segmento 1");
+        await passage.hover();
+        assert.equal(
+          await passage.evaluate((e) => getComputedStyle(e).textDecorationLine),
+          "underline",
+        );
+        if (width === 1440) await passage.press("Enter");
+        else await passage.click();
         await reading.waitFor({ state: "detached" });
       }
       await page.getByText("Sentido diferente.").waitFor();
@@ -1355,8 +1684,21 @@ test("navigation remains usable across workspace, document and administration sc
       await page.getByText("Leonor Silva", { exact: true }).waitFor();
       assert.equal(await page.getByRole("button", { name: "Adicionar", exact: true }).count(), 0);
       await nav.getByRole("link", { name: "Definições" }).click();
-      await page.getByRole("button", { name: "Mudar de conta" }).waitFor();
-      assert.equal(await page.getByText("Modelo predefinido", { exact: true }).count(), 0);
+      await page.getByRole("button", { name: "Sair" }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Mudar de conta" }).count(), 0);
+      assert.equal(await page.getByText("LLM local", { exact: true }).count(), 0);
+      let logouts = 0;
+      await page.route("**/api/logout", (route) => {
+        assert.equal(route.request().method(), "POST");
+        logouts++;
+        return route.fulfill({ status: 204 });
+      });
+      await page.route("**/api/me", (route) => route.fulfill({ status: 401, json: {} }));
+      await page.getByRole("button", { name: "Sair" }).click();
+      const choose = page.getByRole("link", { name: "Escolher outra conta Google" });
+      await choose.waitFor();
+      assert.match(await choose.getAttribute("href"), /account=choose/);
+      assert.equal(logouts, 1);
       assert.deepEqual(unexpected, []);
     } finally {
       await context.close();

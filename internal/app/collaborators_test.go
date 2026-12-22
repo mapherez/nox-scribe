@@ -150,33 +150,64 @@ func TestWorkspaceModelPrecedenceAndPermissions(t *testing.T) {
 	if _, err = db.Exec("INSERT INTO projects(id,name,kind,source_lang,target_lang,created) VALUES('p','Shared','general','en','pt',1)"); err != nil {
 		t.Fatal(err)
 	}
-	wantModel := func(want string) {
-		t.Helper()
-		got, err := s.jobModel("p")
-		if err != nil || got != want {
-			t.Fatalf("model=%q want %q (%v)", got, want, err)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer saved-secret" {
+			t.Error("wrong endpoint or credential")
 		}
-	}
-	set := func(owner bool, value string, want int) {
+		w.Write([]byte(`{"data":[{"id":"other"},{"id":"workspace-model"},{"id":"workspace-model"}]}`))
+	}))
+	defer mock.Close()
+	t.Setenv("OMLX_API_KEY", "")
+	t.Setenv("OMLX_BASE_URL", mock.URL)
+	call := func(h func(http.ResponseWriter, *http.Request, principal), owner bool, value string, want int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
-		s.setWorkspaceSettings(w, httptest.NewRequest("PATCH", "/", strings.NewReader(value)), principal{Owner: owner})
-		if w.Code != want {
-			t.Fatalf("settings %d: %s", w.Code, w.Body.String())
+		h(w, httptest.NewRequest("POST", "/", strings.NewReader(value)), principal{Owner: owner})
+		if w.Code != want || strings.Contains(w.Body.String(), "saved-secret") {
+			t.Fatalf("status %d, want %d or leaked credential", w.Code, want)
 		}
+		return w.Body.String()
 	}
-	wantModel("server-model")
-	set(false, `{"model":"unauthorized"}`, 403)
-	wantModel("server-model")
-	set(true, `{"model":"workspace-model"}`, 204)
-	wantModel("workspace-model")
-	if _, err = db.Exec("UPDATE projects SET model='project-model'"); err != nil {
+	if _, err = db.Exec("UPDATE projects SET model='project-model',review_model='project-review'"); err != nil {
 		t.Fatal(err)
 	}
-	wantModel("project-model")
-	if _, err = db.Exec("UPDATE projects SET model=''"); err != nil {
+	if _, err := db.Exec(`INSERT INTO documents(id,project_id,name,mode,format,status,source_file,created,blocks) VALUES('d','p','D','translation','txt','ready','',1,'[{"id":"a","source":"One","target":"","status":"pending"}]')`); err != nil {
 		t.Fatal(err)
 	}
-	set(true, `{"model":""}`, 204)
-	wantModel("server-model")
+	job := `{"kind":"translate_review","model":"task","review_model":"old","enable_thinking":true}`
+	if w := editorialRequest(s.createJob, "", job); w.Code != 400 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	payload := `{"base_url":"` + mock.URL + `","api_key":"saved-secret","model":"workspace-model","thinking":"off"}`
+	for _, h := range []func(http.ResponseWriter, *http.Request, principal){s.setWorkspaceSettings, s.getWorkspaceSettings, s.listModels, s.testModel} {
+		call(h, false, payload, 403)
+	}
+	call(s.listModels, true, `{"base_url":"`+mock.URL+`"}`, 400)
+	if got := call(s.listModels, true, payload, 200); strings.TrimSpace(got) != `["other","workspace-model"]` {
+		t.Fatal(got)
+	}
+	call(s.setWorkspaceSettings, true, payload, 204)
+	call(s.setWorkspaceSettings, true, strings.Replace(payload, "workspace-model", "missing", 1), 400)
+	call(s.listModels, true, `{"base_url":"http://127.0.0.1:1"}`, 400)
+	call(s.listModels, true, `{"base_url":"`+mock.URL+`/v1/"}`, 200)
+	for _, base := range []string{"http://example.org/v1", "http://127.0.0.1@outside.invalid", "http://localhost:9000/v1?key=test", "http://localhost:70000", "http://localhost/admin"} {
+		call(s.listModels, true, `{"base_url":"`+base+`","api_key":"x"}`, 400)
+	}
+	if got := call(s.getWorkspaceSettings, true, "", 200); !strings.Contains(got, `"has_api_key":true`) || !strings.Contains(got, `"model":"workspace-model"`) {
+		t.Fatal(got)
+	}
+	if w := editorialRequest(s.createJob, "", job); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var model, opts string
+	if err = db.QueryRow("SELECT model,options FROM jobs").Scan(&model, &opts); err != nil || model != "workspace-model" || strings.Contains(opts, `"review_model"`) || !strings.Contains(opts, `"enable_thinking":false`) || strings.Contains(opts, "saved-secret") {
+		t.Fatal("global selection was not respected", err)
+	}
+	if _, err = db.Exec("UPDATE jobs SET model='legacy'"); err != nil {
+		t.Fatal(err)
+	}
+	if w := editorialRequest(s.listJobs, "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"model":"workspace-model"`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+
 }

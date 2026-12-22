@@ -3,14 +3,13 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import type { LeaveGuard } from "./Editor";
 import { request } from "./api";
 import { ProjectSettings } from "./ProjectSettings";
-import { PipelineOptions, ThinkingSelect } from "./JobControls";
-import { Icon, Meter, Modal, RouteLink, Search } from "./ui";
+import { PipelineOptions } from "./JobControls";
+import { LanguageField, Icon, Meter, Modal, RouteLink, Search } from "./ui";
 import {
   docState,
   emptyProgress,
   formatName,
   language,
-  languagePattern,
   positionKey,
   profileKinds,
   readStored,
@@ -18,7 +17,6 @@ import {
   type Navigate,
   type Position,
   type Project,
-  type Thinking,
   type User,
 } from "./workspace";
 type ErrorHandler = (s: string) => void;
@@ -30,7 +28,7 @@ type Common = {
   refresh: () => Promise<void>;
   setError: ErrorHandler;
 };
-function useListState(field: "query" | "scope") {
+function useListState(field: "query" | "scope" | "status") {
   const [value, setValue] = useState<string>(
     () => globalThis.history?.state?.scribeList?.[field] ?? "",
   );
@@ -70,21 +68,26 @@ function ProjectForm({
     }
   };
   return (
-    <Modal title="Novo projeto" onClose={onClose}>
+    <Modal
+      title="Novo projeto"
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
       <form className="stack" onSubmit={create}>
         <label>
           Nome do projeto
-          <input name="name" required autoFocus />
+          <input
+            name="name"
+            required
+            pattern=".*\S.*"
+            title="Indica um nome para o projeto."
+            autoFocus
+          />
         </label>
         <div className="grid two">
-          <label>
-            Língua de origem
-            <input name="source_lang" pattern={languagePattern} defaultValue="en" required />
-          </label>
-          <label>
-            Língua de destino
-            <input name="target_lang" pattern={languagePattern} defaultValue="pt-PT" required />
-          </label>
+          <LanguageField label="Língua de origem" name="source_lang" initial="en" />
+          <LanguageField label="Língua de destino" name="target_lang" initial="pt-PT" />
         </div>
         <label>
           Perfil de tradução
@@ -102,7 +105,7 @@ function ProjectForm({
           </p>
         )}
         <div className="actions">
-          <button type="button" className="button" onClick={onClose}>
+          <button type="button" disabled={busy} className="button" onClick={onClose}>
             Cancelar
           </button>
           <button className="button primary" disabled={busy}>
@@ -123,22 +126,46 @@ export function Home({
   projectsOnly,
 }: Common & { projectsOnly: boolean }) {
   const [create, setCreate] = useState(false);
+  const [query, setQuery] = useListState("query");
   const last = readStored<Position>(positionKey(user.Subject));
   const resume = docs?.find((d) => d.id === last?.doc && projectFor(d));
   function projectFor(d: Doc) {
     return projects.find((p) => p.id === d.project_id);
   }
-  const pending = (docs || []).filter((d) => !!d.progress?.suggestions);
+  const pending = (docs || []).filter((d) => !!d.progress?.suggestions && d.id !== resume?.id);
+  const recent = docs
+    ?.filter((d) => d.id !== resume?.id && !d.progress?.suggestions && projectFor(d))
+    .slice(0, 5);
+  const canStart = !projectsOnly && projects.some((p) => p.role !== "reader");
+  const matches = projects.filter((p) =>
+    p.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
+  );
   return (
     <>
       <header className="page-head">
         <h1>{projectsOnly ? "Projetos" : "Área de trabalho"}</h1>
-        {user.Owner && (
-          <button className="button" onClick={() => setCreate(true)}>
-            <Icon name="plus" />
-            Novo projeto
-          </button>
-        )}
+        <div className="actions">
+          {canStart && (
+            <>
+              <RouteLink className="button primary" navigate={navigate} page="new-translation">
+                <Icon name="plus" />
+                Nova tradução
+              </RouteLink>
+              <RouteLink className="button" navigate={navigate} page="new-review">
+                <Icon name="review" />
+                Nova revisão
+              </RouteLink>
+            </>
+          )}
+          {user.Owner && (
+            <button
+              className={canStart ? "button" : "button primary"}
+              onClick={() => setCreate(true)}
+            >
+              <Icon name="plus" /> Novo projeto
+            </button>
+          )}
+        </div>
       </header>
       {!projectsOnly && resume && last && (
         <section className="home-section">
@@ -149,6 +176,9 @@ export function Home({
               <h3>{resume.name}</h3>
               <p>
                 {projectFor(resume)?.name} · Segmento {last.number} de {resume.progress?.total}
+                {!!resume.progress?.suggestions && (
+                  <small>{resume.progress.suggestions} por decidir</small>
+                )}
               </p>
               <Meter
                 value={resume.progress?.translated || 0}
@@ -193,40 +223,69 @@ export function Home({
           ))}
         </section>
       )}
-      <section className="home-section">
-        {!projectsOnly && <h2>Projetos</h2>}
-        {projects.map((p) => {
-          const n = docs?.filter((d) => d.project_id === p.id).length;
-          return (
-            <div className="deletable-row" key={p.id}>
-              <button className="list-link" onClick={() => navigate(p.id)}>
-                <Icon name="folder" />
-                <strong>{p.name}</strong>
-                <span>
-                  {language(p.source_lang)} → {language(p.target_lang)}
-                </span>
-                <span>{n === undefined ? "" : n === 1 ? "1 documento" : n + " documentos"}</span>
-                <Icon name="chevron" />
-              </button>
-              {user.Owner && (
-                <DeleteItem
-                  kind="project"
-                  id={p.id}
-                  name={p.name}
-                  done={() => void refresh().catch((e) => setError(e.message))}
-                />
-              )}
+      {!projectsOnly && !!recent?.length && (
+        <section className="home-section">
+          <h2>Últimos documentos importados</h2>
+          {recent.map((d) => (
+            <DocumentRow
+              key={d.id}
+              doc={d}
+              navigate={navigate}
+              projectName={projectFor(d)?.name}
+              page={d.mode === "review" ? "reviews" : "translations"}
+            />
+          ))}
+        </section>
+      )}
+      {!docs && !projectsOnly && !!projects.length && (
+        <p role="status" className="empty">
+          A abrir documentos…
+        </p>
+      )}
+      {(projectsOnly || !projects.length || docs?.length === 0) && (
+        <section className="home-section">
+          {!projectsOnly && projects.length > 0 && <h2>Projetos</h2>}
+          {projectsOnly && !!projects.length && (
+            <div className="toolbar">
+              <Search label="Pesquisar projetos" value={query} onChange={setQuery} />
             </div>
-          );
-        })}
-        {!projects.length && (
-          <p className="empty">
-            {user.Owner
-              ? "Cria o primeiro projeto para importar um documento."
-              : "Ainda não tens projetos atribuídos."}
-          </p>
-        )}
-      </section>
+          )}
+          {projectsOnly && !!projects.length && !matches.length && (
+            <p className="empty">Nenhum projeto corresponde à pesquisa.</p>
+          )}
+          {matches.map((p) => {
+            const n = docs?.filter((d) => d.project_id === p.id).length;
+            return (
+              <div className="deletable-row" key={p.id}>
+                <button className="list-link" onClick={() => navigate(p.id)}>
+                  <Icon name="folder" />
+                  <strong>{p.name}</strong>
+                  <span>
+                    {language(p.source_lang)} → {language(p.target_lang)}
+                  </span>
+                  <span>{n === undefined ? "" : n === 1 ? "1 documento" : n + " documentos"}</span>
+                  <Icon name="chevron" />
+                </button>
+                {projectsOnly && user.Owner && (
+                  <DeleteItem
+                    kind="project"
+                    id={p.id}
+                    name={p.name}
+                    done={() => void refresh().catch((e) => setError(e.message))}
+                  />
+                )}
+              </div>
+            );
+          })}
+          {!projects.length && (
+            <p className="empty">
+              {user.Owner
+                ? "Cria o primeiro projeto para importar um documento."
+                : "Ainda não tens projetos atribuídos."}
+            </p>
+          )}
+        </section>
+      )}
       {create && (
         <ProjectForm navigate={navigate} onClose={() => setCreate(false)} refresh={refresh} />
       )}
@@ -246,7 +305,8 @@ export function ProjectView({
   const [query, setQuery] = useListState("query");
   const list = (docs || []).filter(
     (d) =>
-      d.project_id === project.id && d.name.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+      d.project_id === project.id &&
+      d.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
   );
   if (page === "new-document" && project.role !== "reader")
     return <ImportDocument project={project} navigate={navigate} intake={intake} />;
@@ -268,17 +328,6 @@ export function ProjectView({
           </p>
         </div>
         <div className="actions">
-          {user.Owner && (
-            <DeleteItem
-              kind="project"
-              id={project.id}
-              name={project.name}
-              done={() => {
-                navigate(undefined, undefined, "projects");
-                void refresh().catch((e) => setError(e.message));
-              }}
-            />
-          )}
           {project.role !== "reader" && (
             <button
               className="button primary"
@@ -311,6 +360,8 @@ export function ProjectView({
           section={page === "settings" ? "settings" : "resources"}
           refreshProjects={refresh}
           setError={setError}
+          guard={intake.guard}
+          navigate={navigate}
         />
       ) : (
         <>
@@ -359,7 +410,21 @@ function DocumentRow({
 }) {
   const p = d.progress || emptyProgress;
   const review =
-    d.mode === "review" || (p.total > 0 && p.translated === p.total) || !!p.suggestions;
+    d.mode === "review" ||
+    (page !== "translations" &&
+      (page === "reviews" || !!p.suggestions || (p.total > 0 && p.translated === p.total)));
+  const state =
+    d.status !== "ready" || !p.total || p.approved === p.total
+      ? docState(d)
+      : page === "translations" && p.translated === p.total
+        ? "Traduzido"
+        : review && p.suggestions
+          ? p.suggestions === 1
+            ? "1 sugestão"
+            : p.suggestions + " sugestões"
+          : review && p.translated < p.total
+            ? "Tradução parcial"
+            : docState(d);
   const value = review ? p.approved : p.translated;
   return (
     <RouteLink
@@ -378,7 +443,7 @@ function DocumentRow({
       </span>
       <span className="state">
         <Icon name={p.total > 0 && p.approved === p.total ? "check" : review ? "review" : "edit"} />
-        {docState(d)}
+        {state}
       </span>
       <span className="progress-cell">
         {p.total > 0 && (
@@ -402,23 +467,61 @@ export function WorkQueue({
   docs,
   navigate,
   user,
-}: Pick<Common, "projects" | "docs" | "navigate" | "user"> & { mode: "translation" | "review" }) {
+  refresh,
+}: Pick<Common, "projects" | "docs" | "navigate" | "user" | "refresh"> & {
+  mode: "translation" | "review";
+}) {
   const [query, setQuery] = useListState("query");
-  const [scope, setScope] = useListState("scope");
+  const [selectedProject, setScope] = useListState("scope");
+  const scope = projects.some((p) => p.id === selectedProject) ? selectedProject : "";
+  const [status, setStatus] = useListState("status");
+  const [create, setCreate] = useState(false);
   const review = mode === "review",
     page = review ? "reviews" : "translations";
+  if (!projects.length)
+    return (
+      <>
+        <header className="page-head">
+          <h1>{review ? "Revisão" : "Tradução"}</h1>
+          {user.Owner && (
+            <button className="button primary" onClick={() => setCreate(true)}>
+              <Icon name="plus" />
+              Novo projeto
+            </button>
+          )}
+        </header>
+        <p className="empty">
+          {user.Owner
+            ? "Cria um projeto para escolher as línguas e importar o primeiro documento."
+            : "Ainda não tens projetos atribuídos."}
+        </p>
+        {create && (
+          <ProjectForm navigate={navigate} onClose={() => setCreate(false)} refresh={refresh} />
+        )}
+      </>
+    );
   const list = (docs || []).filter((d) => {
     const p = d.progress || emptyProgress;
     const inQueue = review
       ? d.mode === "review" || p.suggestions > 0 || p.translated > 0
       : d.mode === "translation";
+    const matchesStatus =
+      !status ||
+      (status === "import" && (d.status === "import_error" || d.status === "needs_confirmation")) ||
+      (d.status === "ready" &&
+        ((status === "missing" && p.translated < p.total) ||
+          (status === "translated" && p.total > 0 && p.translated === p.total) ||
+          (status === "pending" && p.translated > p.approved) ||
+          (status === "suggestions" && p.suggestions > 0) ||
+          (status === "approved" && p.total > 0 && p.approved === p.total)));
     return (
       inQueue &&
+      matchesStatus &&
       (!scope || scope === d.project_id) &&
       d.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
     );
   });
-  const canImport = projects.some((p) => p.role !== "reader");
+  const canImport = projects.some((p) => p.role !== "reader" && (!scope || scope === p.id));
   return (
     <>
       <header className="page-head">
@@ -427,6 +530,7 @@ export function WorkQueue({
           <RouteLink
             className="button primary"
             navigate={navigate}
+            project={scope || undefined}
             page={review ? "new-review" : "new-translation"}
           >
             <Icon name="plus" />
@@ -434,6 +538,12 @@ export function WorkQueue({
           </RouteLink>
         )}
       </header>
+      {review && canImport && (
+        <p className="queue-info">
+          Abre um documento para rever a tradução ou usa <strong>Nova revisão</strong> para importar
+          o original e uma tradução existente.
+        </p>
+      )}
       <div className="toolbar queue-filters">
         <Search value={query} onChange={setQuery} label="Pesquisar documentos" />
         <label>
@@ -451,6 +561,37 @@ export function WorkQueue({
             ))}
           </select>
         </label>
+        <label>
+          Estado
+          <select value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="">Todos os estados</option>
+            {review ? (
+              <>
+                <option value="suggestions">Com sugestões</option>
+                <option value="pending">Por aprovar</option>
+                <option value="approved">Aprovados</option>
+              </>
+            ) : (
+              <>
+                <option value="missing">Por traduzir</option>
+                <option value="translated">Traduzidos</option>
+              </>
+            )}
+            <option value="import">Importação por resolver</option>
+          </select>
+        </label>
+        {(scope || query || status) && (
+          <button
+            className="text-action"
+            onClick={() => {
+              setScope("");
+              setStatus("");
+              setQuery("");
+            }}
+          >
+            Limpar filtros
+          </button>
+        )}
       </div>
       <div className="doc-list">
         <div className="doc-row list-head">
@@ -473,19 +614,12 @@ export function WorkQueue({
           <p>
             {!docs
               ? "A abrir documentos…"
-              : query || scope
+              : query || scope || status
                 ? "Nenhum documento corresponde à pesquisa."
                 : review
                   ? "Ainda não há traduções para rever."
                   : "Ainda não há documentos para traduzir."}
           </p>
-          {docs && !projects.length && (
-            <RouteLink className="crumb" navigate={navigate} page="projects">
-              {user.Owner
-                ? "Abrir Projetos para criar o primeiro projeto"
-                : "Ver projetos atribuídos"}
-            </RouteLink>
-          )}
         </div>
       )}
     </>
@@ -496,9 +630,14 @@ export function NewWork({
   projects,
   navigate,
   intake,
-}: Pick<Common, "projects" | "navigate"> & { mode: "translation" | "review"; intake: Intake }) {
+  selected,
+}: Pick<Common, "projects" | "navigate"> & {
+  selected?: string;
+  mode: "translation" | "review";
+  intake: Intake;
+}) {
   const writable = projects.filter((p) => p.role !== "reader");
-  if (!writable.length)
+  if (!writable.length || (selected && !writable.some((p) => p.id === selected)))
     return (
       <>
         <header className="page-head">
@@ -512,7 +651,9 @@ export function NewWork({
     );
   return (
     <ImportDocument
-      project={writable[0]}
+      key={selected}
+      project={writable.find((p) => p.id === selected) || writable[0]}
+      selected={selected}
       projects={writable}
       initialMode={mode}
       navigate={navigate}
@@ -523,11 +664,8 @@ export function NewWork({
 type Format = "txt" | "md" | "docx";
 export type ImportDraft = {
   mode: "translation" | "review";
-  thinking: Thinking;
   whole: boolean;
   pipeline?: boolean;
-  reviewModel?: string;
-  reviewThinking?: Thinking;
   sample?: boolean;
   projectId: string;
   format: Format;
@@ -601,21 +739,22 @@ function ImportDocument({
   project: initialProject,
   projects,
   initialMode,
+  selected,
   navigate,
   intake: { drafts, guard },
 }: {
   project: Project;
   projects?: Project[];
   initialMode?: "translation" | "review";
+  selected?: string;
   navigate: Navigate;
   intake: Intake;
 }) {
-  const key = initialMode || initialProject.id;
+  const key = initialMode ? initialMode + ":" + (selected || "") : initialProject.id;
   const [draft, setDraft] = useState<ImportDraft>(
     () =>
       drafts.get(key) ?? {
         mode: initialMode || "translation",
-        thinking: "default",
         whole: false,
         projectId: initialProject.id,
         format: "txt",
@@ -629,7 +768,6 @@ function ImportDocument({
   );
   const {
     mode,
-    thinking,
     whole,
     projectId,
     format,
@@ -642,6 +780,7 @@ function ImportDocument({
   } = draft;
   const change = (values: Partial<ImportDraft>) => setDraft((old) => ({ ...old, ...values }));
   const project = projects?.find((p) => p.id === projectId) || initialProject;
+  const needsProject = !!projects && project.id !== projectId;
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState("");
   const uploading = useRef(false);
@@ -662,7 +801,12 @@ function ImportDocument({
   };
   function pickOriginal(file: File | null) {
     if (!file) {
-      change({ original: null });
+      setIssue("");
+      change({
+        original: null,
+        format: format === "docx" ? "txt" : format,
+        name: nameEdited ? name : "",
+      });
       return;
     }
     const f = fileFormat(file);
@@ -677,9 +821,21 @@ function ImportDocument({
       name: nameEdited ? name : file.name.replace(/\.[^.]+$/, ""),
     });
   }
+  const documentName = (
+    <label>
+      Nome do documento (opcional)
+      <input
+        placeholder={original?.name || "Usar a primeira linha"}
+        value={name}
+        onChange={(e) => {
+          change({ name: e.target.value, nameEdited: !!e.target.value });
+        }}
+      />
+    </label>
+  );
   const upload = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (uploading.current) return;
+    if (uploading.current || needsProject) return;
     setIssue("");
     if (!original && (!source.trim() || format === "docx")) {
       setIssue("Adiciona o original para continuar.");
@@ -696,19 +852,18 @@ function ImportDocument({
     const data = new FormData();
     data.set(
       "name",
-      name.trim() || source.trim().split(/\r?\n/)[0]?.slice(0, 75) || "Novo documento",
+      name.trim() ||
+        original?.name.replace(/\.[^.]+$/, "") ||
+        source.trim().split(/\r?\n/)[0]?.slice(0, 75) ||
+        "Novo documento",
     );
     data.set("mode", mode);
     data.set("format", format);
     data.set("start", String(whole));
     if (whole && mode === "translation" && draft.pipeline) {
       data.set("pipeline", "true");
-      data.set("review_model", draft.reviewModel ?? project.review_model ?? "");
-      if (draft.reviewThinking && draft.reviewThinking !== "default")
-        data.set("review_thinking", String(draft.reviewThinking === "on"));
       if (draft.sample) data.set("sample", "true");
     }
-    if (whole && thinking !== "default") data.set("enable_thinking", String(thinking === "on"));
     if (original) data.set("source_file", original);
     else data.set("source_text", source);
     if (mode === "review") {
@@ -763,7 +918,16 @@ function ImportDocument({
         {projects && (
           <label>
             Projeto
-            <select value={project.id} onChange={(e) => change({ projectId: e.target.value })}>
+            <select
+              required
+              value={needsProject ? "" : project.id}
+              onChange={(e) => change({ projectId: e.target.value })}
+            >
+              {needsProject && (
+                <option value="" disabled>
+                  Projeto indisponível. Escolhe outro projeto.
+                </option>
+              )}
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -771,6 +935,23 @@ function ImportDocument({
               ))}
             </select>
           </label>
+        )}
+        {!needsProject && (
+          <div className="language-pair">
+            <span>
+              <small>Origem</small>
+              {language(project.source_lang)}
+            </span>
+            <Icon name="arrow" />
+            <span>
+              <small>Destino</small>
+              {language(project.target_lang)}
+            </span>
+            <span>
+              <small>Perfil</small>
+              {profileKinds[project.kind]}
+            </span>
+          </div>
         )}
         {!initialMode && (
           <fieldset className="mode-choice">
@@ -801,15 +982,18 @@ function ImportDocument({
           onFile={pickOriginal}
           onText={(source) => change({ source })}
         />
+        {original && documentName}
         {!original && (
-          <label>
-            Formato do original
-            <select value={format} onChange={(e) => change({ format: e.target.value as Format })}>
-              <option value="txt">TXT</option>
-              <option value="md">Markdown</option>
-              <option value="docx">DOCX</option>
-            </select>
-          </label>
+          <div className="grid two intake-fields">
+            <label>
+              Formato do texto
+              <select value={format} onChange={(e) => change({ format: e.target.value as Format })}>
+                <option value="txt">TXT</option>
+                <option value="md">Markdown</option>
+              </select>
+            </label>
+            {documentName}
+          </div>
         )}
         {mode === "review" && (
           <>
@@ -826,41 +1010,26 @@ function ImportDocument({
             </p>
           </>
         )}
-        <label>
-          Nome do documento
-          <input
-            value={name}
-            onChange={(e) => {
-              change({ name: e.target.value, nameEdited: !!e.target.value });
-            }}
-          />
-        </label>
-        <div className="language-pair">
-          <span>
-            <small>Origem</small>
-            {language(project.source_lang)}
-          </span>
-          <Icon name="arrow" />
-          <span>
-            <small>Destino</small>
-            {language(project.target_lang)}
-          </span>
-        </div>
         {issue && (
           <p className="error-text" role="alert">
             {issue}
           </p>
         )}
-        <details>
-          <summary>
-            Perfil · {profileKinds[project.kind]} · {project.source_lang} → {project.target_lang}
-          </summary>
-          <p>Público · {project.audience || "Geral"}</p>
-          <p>Tom · {project.tone || "Natural"}</p>
-          <p>Tratamento · {project.address || "Conforme o original"}</p>
-          <p>Ortografia · {project.spelling || language(project.target_lang)}</p>
-          <p>Instruções · {project.context || "Sem instruções adicionais"}</p>
-        </details>
+        {!needsProject &&
+          (project.audience ||
+            project.tone ||
+            project.address ||
+            project.spelling ||
+            project.context) && (
+            <details>
+              <summary>Instruções do projeto</summary>
+              {project.audience && <p>Público · {project.audience}</p>}
+              {project.tone && <p>Tom · {project.tone}</p>}
+              {project.address && <p>Tratamento · {project.address}</p>}
+              {project.spelling && <p>Ortografia · {project.spelling}</p>}
+              {project.context && <p>{project.context}</p>}
+            </details>
+          )}
         <fieldset className="intake-task">
           <legend>Depois de importar</legend>
           <label>
@@ -894,20 +1063,14 @@ function ImportDocument({
           )}
           {mode === "translation" && whole && draft.pipeline && (
             <PipelineOptions
-              model={project.model}
-              reviewModel={draft.reviewModel ?? project.review_model ?? ""}
-              reviewThinking={draft.reviewThinking || "default"}
               sample={!!draft.sample}
-              change={change}
+              change={(sample) => change({ sample })}
               summary="Documento inteiro · contagem após a importação"
             />
           )}
-          {whole && (
-            <ThinkingSelect value={thinking} onChange={(thinking) => change({ thinking })} />
-          )}
         </fieldset>
         <div className="actions">
-          <button className="button primary" disabled={busy}>
+          <button className="button primary" disabled={busy || needsProject}>
             {busy
               ? "A importar…"
               : !whole
@@ -918,6 +1081,40 @@ function ImportDocument({
                     ? "Importar, traduzir e rever"
                     : "Importar e traduzir"}
           </button>
+          <button
+            type="button"
+            className="button"
+            disabled={busy}
+            onClick={() => {
+              if (initialMode)
+                navigate(undefined, undefined, mode === "review" ? "reviews" : "translations");
+              else navigate(project.id);
+            }}
+          >
+            Voltar
+          </button>
+          {(original || source || translation || target || name) && (
+            <button
+              type="button"
+              className="text-action"
+              disabled={busy}
+              onClick={() => {
+                if (!window.confirm("Limpar os ficheiros e o texto desta importação?")) return;
+                setIssue("");
+                change({
+                  name: "",
+                  nameEdited: false,
+                  source: "",
+                  target: "",
+                  format: "txt",
+                  original: null,
+                  translation: null,
+                });
+              }}
+            >
+              Limpar formulário
+            </button>
+          )}
         </div>
       </form>
     </>
