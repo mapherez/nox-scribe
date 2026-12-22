@@ -14,5 +14,16 @@
   ["Open https://example.test/1", "Abrir https://example.test/2", "url"],
   ["AB42", "AB43", "identifier"],
   ["file", "arquivo", "glossary", "file", "arquivo", "forbidden"],
-  ["network", "malha", "", "network", "rede", "mandatory", "malha"]
+  ["network", "malha", "", "network", "rede", "mandatory", "malha"],
+  ["€1,234.50", "1 234,50 €", ""],
+  ["1,000", "1.000", "ambiguous"],
+  ["Ref AB-42", "Ref AB-43", "identifier"],
+  ["A 20 B 30", "B 20 A 30", "number"],
+  ["−12.5%", "+12,5 %", "number"],
+  ["%1$s %1$s", "%1$s", "placeholder"],
+  ["test@example.org", "teste@example.org", "email"],
+  ["art", "artista", "glossary", "art", "art", "preserve"],
+  ["x {id} {id}", "x {id} {id}", ""],
+  ["打开文件", "Abrir", "glossary", "文件", "ficheiro", "mandatory"],
+  ["art_work", "obra", "glossary", "art", "arte", "mandatory"]
 ]

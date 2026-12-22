@@ -461,7 +461,7 @@ func TestSharedChecks(t *testing.T) {
 		var terms []termRule
 		if len(row) > 3 {
 			choices, _ := json.Marshal(row[6:])
-			terms = []termRule{{row[3], row[4], string(choices), row[5]}}
+			terms = []termRule{{src: row[3], dst: row[4], raw: string(choices), mode: row[5]}}
 		}
 		issues := checkText(row[0], row[1], "txt", terms)
 		if row[2] == "" && len(issues) > 0 || row[2] != "" && !slices.ContainsFunc(issues, func(q map[string]any) bool { return q["type"] == row[2] }) {
@@ -478,7 +478,7 @@ func TestLiveChecksAndRepetitions(t *testing.T) {
 	first := editorialRequest(s.getDocument, "", "")
 	if _, err := s.db.Exec(`INSERT INTO glossaries VALUES('g','Terms','owner',1);
  INSERT INTO project_glossaries VALUES('p','g');
- INSERT INTO glossary_terms VALUES('term','g','file','ficheiro','[]','mandatory');`); err != nil {
+ INSERT INTO glossary_terms(id,glossary_id,source,target,alternatives,mode) VALUES('term','g','file','ficheiro','[]','mandatory');`); err != nil {
 		t.Fatal(err)
 	}
 	second := editorialRequest(s.getDocument, "", "")
@@ -580,7 +580,7 @@ print(json.dumps(out,ensure_ascii=False))`
 		var terms []termRule
 		if len(row) > 3 {
 			choices, _ := json.Marshal(row[6:])
-			terms = []termRule{{row[3], row[4], string(choices), row[5]}}
+			terms = []termRule{{src: row[3], dst: row[4], raw: string(choices), mode: row[5]}}
 		}
 		issues := checkText(row[0], row[1], "txt", terms)
 		if !reflect.DeepEqual(issues, results[i]) {
@@ -664,5 +664,32 @@ func TestProposalCannotSurviveTextRoundTrip(t *testing.T) {
 	}
 	if w := editorialRequest(s.updateBlock, "c", `{"action":"apply_suggestion","base_version":2}`); w.Code != 409 {
 		t.Fatalf("stale suggestion applied: %s", w.Body.String())
+	}
+}
+
+func TestUpgradeVersionOneResources(t *testing.T) {
+	dir := legacyCopy(t)
+	db, err := sql.Open("sqlite", filepath.Join(dir, "scribe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(deliverySchema + `
+ INSERT INTO glossaries VALUES('g','Terms','owner',1),('multi','Multi','owner',1);
+ INSERT INTO project_glossaries VALUES('p','g'),('p','multi'),('q','multi');
+ INSERT INTO glossary_terms VALUES('t','g','file','ficheiro','[]','translate'),('u','multi','page','página','[]','translate');
+ PRAGMA user_version=1;`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db, err = openDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{"SELECT count(*) FROM glossary_terms WHERE source_lang='en' AND target_lang='pt-PT' AND mode='translate' AND id='t'", "SELECT count(*) FROM project_rules WHERE project_id='p' AND ambiguous AND id='u'", "SELECT count(*) FROM memory_entries WHERE id='entry' AND NOT EXISTS(SELECT 1 FROM memory_validations)"} {
+		var got int
+		if err = db.QueryRow(q).Scan(&got); err != nil || got != 1 {
+			t.Fatal(q, got, err)
+		}
 	}
 }

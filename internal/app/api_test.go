@@ -109,7 +109,7 @@ func TestDOCXNumberWarningsUseVisibleText(t *testing.T) {
 		t.Fatalf("protected placeholder dismissed: %s", result.Body.String())
 	}
 	body = call(http.MethodPatch, `{"action":"edit","target":"Regra 2<b>4</b>, rascunho café<i>3</i> {name}"}`).Body.String()
-	if !strings.Contains(body, "number: original [23]; tradução [24].") {
+	if !strings.Contains(body, "Número · original [23], tradução [24].") {
 		t.Fatalf("real numeric change was missed: %s", body)
 	}
 	body = call(http.MethodPatch, `{"action":"approve","target":"Regra 2<b>3</b>, rascunho café<i>3</i> {name}"}`).Body.String()

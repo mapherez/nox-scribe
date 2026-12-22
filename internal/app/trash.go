@@ -14,15 +14,16 @@ import (
 )
 
 type trashItem struct {
-	Kind    string         `json:"kind"`
-	ID      string         `json:"id"`
-	Name    string         `json:"name"`
-	Created int64          `json:"created,omitempty"`
-	Files   *int           `json:"files,omitempty"`
-	Uses    *int           `json:"uses,omitempty"`
-	Terms   *int           `json:"terms,omitempty"`
-	Counts  map[string]int `json:"counts,omitempty"`
-	Shared  []string       `json:"shared,omitempty"`
+	Kind          string         `json:"kind"`
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	Created       int64          `json:"created,omitempty"`
+	Files         *int           `json:"files,omitempty"`
+	Uses          *int           `json:"uses,omitempty"`
+	Terms         *int           `json:"terms,omitempty"`
+	Counts        map[string]int `json:"counts,omitempty"`
+	SharedEntries int            `json:"shared_entries,omitempty"`
+	Shared        []string       `json:"shared,omitempty"`
 }
 
 const descendants = `WITH RECURSIVE items(kind,id) AS (SELECT ?,? UNION SELECT e.kind,e.id FROM trash_item_edges e JOIN items i ON i.kind=e.parent_kind AND i.id=e.parent_id) `
@@ -112,7 +113,7 @@ func (s *server) changeTrash(w http.ResponseWriter, r *http.Request, p principal
 			_, err = tx.Exec(descendants+"INSERT INTO trash_contents SELECT ?,?,kind,id FROM items", i.Kind, i.ID, i.Kind, i.ID)
 		}
 		if err == nil {
-			_, err = tx.Exec(`UPDATE jobs SET status='cancelled',updated=unixepoch() WHERE status IN ('queued','running','waiting_import') AND document_id IN (SELECT id FROM trash_contents WHERE root_kind=? AND root_id=? AND kind='document')`, i.Kind, i.ID)
+			_, err = tx.Exec(`UPDATE jobs SET status='cancelled',updated=unixepoch() WHERE status IN ('queued','running','waiting_import','paused') AND document_id IN (SELECT id FROM trash_contents WHERE root_kind=? AND root_id=? AND kind='document')`, i.Kind, i.ID)
 		}
 	}
 	if err == nil && restore {
@@ -169,6 +170,9 @@ func (i *trashItem) loadImpact(tx *sql.Tx) error {
 			return e
 		}
 		i.Files = &n
+		if e = tx.QueryRow(descendants+`SELECT count(*) FROM live_entries e JOIN live_memories m ON m.id=e.memory_id WHERE e.origin_document IN (SELECT id FROM items WHERE kind='document') AND e.id NOT IN (SELECT id FROM items WHERE kind='entry')`, i.Kind, i.ID).Scan(&i.SharedEntries); e != nil {
+			return e
+		}
 	}
 	if i.Kind == "memory" || i.Kind == "glossary" {
 		q := "SELECT count(*) FROM project_memories WHERE memory_id=?"

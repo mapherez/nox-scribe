@@ -612,6 +612,37 @@ test("navigation remains usable across workspace, document and administration sc
         assert.equal(imports[1].start, "true");
         assert.equal(imports[1].mode, "review");
         assert.equal(imports[1].enable_thinking, "false");
+        await page.goto(origin + "/?page=new-translation");
+        await page.getByLabel("Original em texto").fill("One.\n\nTwo.");
+        await page.getByRole("radio", { name: "Traduzir e rever" }).check();
+        await page.getByLabel("Modelo de revisão").fill("revisor");
+        await page.getByLabel("Raciocínio na revisão").selectOption("off");
+        await page.getByRole("button", { name: "Importar, traduzir e rever" }).click();
+        await page.getByRole("heading", { name: original.name }).waitFor();
+        assert.equal(imports[2].pipeline, "true");
+        assert.equal(imports[2].review_model, "revisor");
+        assert.equal(imports[2].review_thinking, "false");
+        let requested;
+        await page.route("**/api/documents/manual/jobs", (route) => {
+          if (route.request().method() === "POST") {
+            requested = route.request().postDataJSON();
+            return route.fulfill({ status: 201, json: { id: "combined" } });
+          }
+          return route.fulfill({ json: [] });
+        });
+        await page.getByRole("button", { name: "Traduzir e rever", exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: "Traduzir e rever" });
+        await dialog.getByLabel("Modelo de tradução").fill("m1");
+        await dialog.getByLabel("Modelo de revisão").fill("m2");
+        await dialog.getByLabel("Parar para avaliar", { exact: false }).check();
+        await Promise.all([
+          page.waitForResponse((r) => r.url().endsWith("/jobs") && r.request().method() === "POST"),
+          dialog.getByRole("button", { name: "Iniciar tradução e revisão" }).click(),
+        ]);
+        assert.equal(requested.kind, "translate_review");
+        assert.equal(requested.model, "m1");
+        assert.equal(requested.review_model, "m2");
+        assert.equal(requested.sample, true);
         assert.deepEqual(unexpected, []);
       } finally {
         await context.close();
@@ -996,6 +1027,101 @@ test("navigation remains usable across workspace, document and administration sc
       }
     },
   );
+  await t.test("read a section and decide one anchored finding", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    try {
+      const issue = {
+        id: "one",
+        before: "Guia",
+        after: "Manual",
+        source_span: "guide",
+        category: "accuracy",
+        severity: "major",
+        explanation: "Sentido diferente.",
+        proposed: "Manual de instalação",
+        base_version: 0,
+      };
+      const block = {
+        ...original.blocks[0],
+        version: 0,
+        status: "suggested",
+        suggestion: { ...issue, issues: [issue] },
+      };
+      await page.route("**/api/documents/manual", (route) =>
+        route.fulfill({ json: { ...original, blocks: [block] } }),
+      );
+      await page.route("**/api/documents/manual/blocks/s1", (route) => {
+        const body = route.request().postDataJSON();
+        assert.equal(body.issue_id, "one");
+        assert.equal(body.action, "apply_suggestion");
+        return route.fulfill({
+          json: {
+            ...block,
+            status: "edited",
+            target: issue.proposed,
+            version: 1,
+            suggestion: null,
+          },
+        });
+      });
+      await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 840 });
+        await page.getByRole("button", { name: "Leitura corrida" }).click({ timeout: 3000 });
+        const reading = page.getByRole("dialog", { name: "Leitura corrida" });
+        await reading.getByText("Guia de instalação", { exact: true }).waitFor();
+        await reading
+          .getByRole("button", { name: "Voltar ao segmento 1", exact: true })
+          .press("Enter");
+        await reading.waitFor({ state: "detached" });
+      }
+      await page.getByText("Sentido diferente.").waitFor();
+      await page.getByRole("button", { name: "Aplicar alteração" }).click();
+      await page.getByText("Alteração aplicada ao rascunho.").waitFor();
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
+  await t.test("owner can validate a memory and create a scoped project rule", async () => {
+    const { context, page, unexpected } = await fixture(browser);
+    const bodies = [];
+    try {
+      for (const path of ["documents/manual/blocks/s1/memory", "glossaries/project-atlas/terms"]) {
+        await page.route("**/api/" + path, (route) => {
+          bodies.push(route.request().postDataJSON());
+          return route.fulfill({ json: { id: "saved", state: "created" } });
+        });
+      }
+      await page.goto(origin + "/?project=atlas&document=manual&page=translations");
+      const open = page.getByRole("button", { name: "Guardar na memória…" });
+      await open.click();
+      const dlg = page.getByRole("dialog");
+      const check = dlg.getByRole("checkbox", { name: /Validar para reutilização/ });
+      assert.equal(await check.isChecked(), false);
+      await check.check();
+      await dlg.getByRole("button", { name: "Guardar segmento inteiro" }).click();
+      await page.getByText("Excerto validado para reutilização.").waitFor();
+      assert.equal(bodies[0].validate, true);
+      await open.click();
+      await dlg.getByLabel("Guardar em").selectOption("term");
+      await dlg.getByLabel("Regra").selectOption("mandatory");
+      await dlg.getByLabel("Alternativas").fill("Guia, Manual");
+      await dlg.getByRole("button", { name: "Criar termo" }).click();
+      await page.getByText("Termo criado no glossário do projeto.").waitFor();
+      assert.deepEqual(bodies[1], {
+        source: "Installation guide",
+        target: "Guia de instalação",
+        mode: "mandatory",
+        source_lang: "en",
+        target_lang: "pt-PT",
+        alternatives: ["Guia", "Manual"],
+      });
+      assert.deepEqual(unexpected, []);
+    } finally {
+      await context.close();
+    }
+  });
   await t.test(
     "tapping the contextual action preserves the selected excerpt on a touch viewport",
     async () => {

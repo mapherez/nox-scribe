@@ -296,7 +296,37 @@ export function Settings({ user, logout }: { user: User; logout: (choose?: boole
   const key = readingSizeKey(user.Subject);
   const [size, setSize] = useState(() => readStored<string>(key) || "normal");
   const [model, setModel] = useState("");
-  const [defaults, setDefaults] = useState<{ model: string; server_model: string } | null>(null);
+  const [reviewModel, setReviewModel] = useState("");
+  const [diagnostic, setDiagnostic] = useState<{
+    api: boolean;
+    reachable: boolean;
+    authenticated: boolean;
+    available: boolean;
+    generation: boolean;
+    message: string;
+  } | null>(null);
+  async function testConnection(value: string) {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    setDiagnostic(null);
+    try {
+      setDiagnostic(
+        await request("/api/models/test", "POST", {
+          model: value.trim() || defaults?.server_model,
+        }),
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const [defaults, setDefaults] = useState<{
+    model: string;
+    server_model: string;
+    review_model?: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -304,11 +334,12 @@ export function Settings({ user, logout }: { user: User; logout: (choose?: boole
   useEffect(() => {
     if (!user.Owner) return;
     let live = true;
-    request<{ model: string; server_model: string }>("/api/settings")
+    request<{ model: string; server_model: string; review_model?: string }>("/api/settings")
       .then((data) => {
         if (live) {
           setDefaults(data);
           setModel(data.model);
+          setReviewModel(data.review_model || "");
         }
       })
       .catch((e) => {
@@ -325,8 +356,11 @@ export function Settings({ user, logout }: { user: User; logout: (choose?: boole
     setError("");
     setMessage("");
     try {
-      await request("/api/settings", "PATCH", { model: model.trim() });
-      setDefaults({ ...defaults, model: model.trim() });
+      await request("/api/settings", "PATCH", {
+        model: model.trim(),
+        review_model: reviewModel.trim(),
+      });
+      setDefaults({ ...defaults, model: model.trim(), review_model: reviewModel.trim() });
       setModel(model.trim());
       setMessage("Modelo predefinido guardado.");
     } catch (e) {
@@ -407,13 +441,65 @@ export function Settings({ user, logout }: { user: User; logout: (choose?: boole
                     onChange={(e) => setModel(e.target.value)}
                   />
                 </label>
+                <label>
+                  Modelo de revisão
+                  <input
+                    value={reviewModel}
+                    onChange={(e) => setReviewModel(e.target.value)}
+                    placeholder="Herdar o modelo principal"
+                  />
+                </label>
+                <small>O teste envia um pedido sintético ao oMLX local, sem documentos.</small>
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy}
+                    onClick={() => void testConnection(model)}
+                  >
+                    Testar ligação
+                  </button>
+                  {reviewModel && (
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void testConnection(reviewModel)}
+                    >
+                      Testar revisor
+                    </button>
+                  )}
+                </div>
+                {diagnostic && (
+                  <div role="status">
+                    <p>{diagnostic.message}</p>
+                    <small>
+                      {[
+                        ["API da aplicação", diagnostic.api],
+                        ["Servidor", diagnostic.reachable],
+                        ["Autenticação", diagnostic.authenticated],
+                        ["Modelo", diagnostic.available],
+                        ["Geração", diagnostic.generation],
+                      ]
+                        .map(([label, ok]) => label + " · " + (ok ? "OK" : "por confirmar"))
+                        .join(" / ")}
+                    </small>
+                  </div>
+                )}
                 <small>
                   {defaults.server_model
                     ? "Com o campo vazio, é usado o modelo do servidor · " + defaults.server_model
                     : "Indica o ID do modelo disponibilizado pelo servidor."}
                 </small>
                 <div>
-                  <button className="button" disabled={busy || model.trim() === defaults.model}>
+                  <button
+                    className="button"
+                    disabled={
+                      busy ||
+                      (model.trim() === defaults.model &&
+                        reviewModel.trim() === (defaults.review_model || ""))
+                    }
+                  >
                     Guardar modelo
                   </button>
                 </div>

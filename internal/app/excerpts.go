@@ -44,9 +44,10 @@ func (s *server) saveMemoryExcerpt(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	var input struct {
-		Source string  `json:"source"`
-		Target string  `json:"target"`
-		Base   *string `json:"base_target"`
+		Source   string  `json:"source"`
+		Target   string  `json:"target"`
+		Validate bool    `json:"validate"`
+		Base     *string `json:"base_target"`
 	}
 	if decode(r, &input) != nil || input.Base == nil {
 		writeError(w, 400, "Escolhe o original e a tradução do excerto.")
@@ -121,6 +122,13 @@ func (s *server) saveMemoryExcerpt(w http.ResponseWriter, r *http.Request, p pri
 			_, err = tx.Exec(bumpTrashVersion)
 		}
 	}
+	if err == nil && input.Validate {
+		if strings.TrimSpace(p.Subject) == "" {
+			writeError(w, 400, "Identifica o autor da validação.")
+			return
+		}
+		_, err = tx.Exec("INSERT OR IGNORE INTO memory_validations VALUES(?,?,unixepoch())", entry, p.Subject)
+	}
 	if err == nil {
 		err = tx.Commit()
 	}
@@ -185,7 +193,7 @@ func (s *server) blockMemoryMatches(w http.ResponseWriter, r *http.Request, p pr
 		dbError(w, err)
 		return
 	}
-	rows, err := tx.Query(`SELECT e.id,e.source,e.target,m.name,e.source_hash=? AS exact FROM project_memories a
+	rows, err := tx.Query(`SELECT e.id,e.source,e.target,m.name, EXISTS(SELECT 1 FROM memory_validations v WHERE v.entry_id=e.id),e.source_hash=? AS exact FROM project_memories a
  JOIN live_memories m ON m.id=a.memory_id JOIN live_entries e ON e.memory_id=m.id
  WHERE a.project_id=? AND e.source_lang=? AND e.target_lang=? AND (e.source_hash=? OR instr(?,e.source)>0)
  ORDER BY exact DESC,e.created DESC,e.id`, normalizedHash(seg.source), project, seg.sourceLang, seg.targetLang, normalizedHash(seg.source), seg.source)
@@ -195,16 +203,17 @@ func (s *server) blockMemoryMatches(w http.ResponseWriter, r *http.Request, p pr
 	}
 	defer rows.Close()
 	type match struct {
-		ID     string `json:"id"`
-		Source string `json:"source"`
-		Target string `json:"target"`
-		Name   string `json:"name"`
-		Exact  bool   `json:"exact"`
+		ID        string `json:"id"`
+		Source    string `json:"source"`
+		Target    string `json:"target"`
+		Name      string `json:"name"`
+		Validated bool   `json:"validated"`
+		Exact     bool   `json:"exact"`
 	}
 	out := []match{}
 	for len(out) < 20 && rows.Next() {
 		var m match
-		if err = rows.Scan(&m.ID, &m.Source, &m.Target, &m.Name, &m.Exact); err != nil {
+		if err = rows.Scan(&m.ID, &m.Source, &m.Target, &m.Name, &m.Validated, &m.Exact); err != nil {
 			dbError(w, err)
 			return
 		}

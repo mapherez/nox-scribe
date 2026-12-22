@@ -56,6 +56,9 @@ func (s *server) listUndoTasks(w http.ResponseWriter, r *http.Request, p princip
 // Store only the editorial state. Source text, formatting metadata and unknown document fields
 // remain in the document during restoration.
 type editorialState struct {
+	Reviewed   any    `json:"reviewed_version"`
+	ReviewJob  any    `json:"review_job"`
+	Question   any    `json:"review_question"`
 	Target     string `json:"target"`
 	Status     string `json:"status"`
 	Suggestion any    `json:"suggestion"`
@@ -66,11 +69,11 @@ type editorialState struct {
 func stateOf(b map[string]any) editorialState {
 	target, _ := b["target"].(string)
 	status, _ := b["status"].(string)
-	return editorialState{target, status, b["suggestion"], b["qa"], b["memory"]}
+	return editorialState{b["reviewed_version"], b["review_job"], b["review_question"], target, status, b["suggestion"], b["qa"], b["memory"]}
 }
 func (s editorialState) apply(b map[string]any) {
 	b["target"], b["status"] = s.Target, s.Status
-	for k, v := range map[string]any{"suggestion": s.Suggestion, "qa": s.QA, "memory": s.Memory} {
+	for k, v := range map[string]any{"reviewed_version": s.Reviewed, "review_job": s.ReviewJob, "review_question": s.Question, "suggestion": s.Suggestion, "qa": s.QA, "memory": s.Memory} {
 		if v == nil {
 			delete(b, k)
 		} else {
@@ -241,14 +244,19 @@ func (s *server) undoTask(w http.ResponseWriter, r *http.Request, p principal) {
 			version, _ := b["version"].(float64)
 			b["version"] = version + 1
 		}
-		delete(b, "reviewed_version")
 		e.before.apply(b)
+		if e.before.Target != e.after.Target {
+			delete(b, "reviewed_version")
+		}
 		if e.legacy {
 			before, _ := json.Marshal(e.before)
 			after, _ := json.Marshal(e.after)
 			_, err = tx.Exec("INSERT INTO job_effects(job_id,block_id,before_state,after_state,change_id,undone) VALUES(?,?,?,?,?,1)", job, id, string(before), string(after), e.changeID)
 		} else {
 			_, err = tx.Exec("UPDATE job_effects SET undone=1 WHERE job_id=? AND block_id=?", job, id)
+		}
+		if err == nil {
+			_, err = tx.Exec("UPDATE job_results SET outcome='undone' WHERE job_id=? AND block_id=?", job, id)
 		}
 		if err == nil {
 			_, err = tx.Exec("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created) VALUES(?,?,?,?,?,?,unixepoch())", doc, id, p.Subject, "undo_"+kind, e.after.Target, e.before.Target)
@@ -367,7 +375,7 @@ func legacyEffects(tx *sql.Tx, doc, job, kind string, progress, started int64, c
 		if !ok {
 			continue
 		}
-		before := editorialState{b.Target, b.Status, b.Suggestion, b.QA, b.Memory}
+		before := editorialState{nil, nil, nil, b.Target, b.Status, b.Suggestion, b.QA, b.Memory}
 		e := effect{before: before, after: after, legacy: true}
 		records := audit[b.ID]
 		if kind == "translate" {

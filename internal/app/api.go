@@ -16,6 +16,9 @@ import (
 )
 
 type project struct {
+	ReviewModel  string `json:"review_model,omitempty"`
+	Address      string `json:"address"`
+	Spelling     string `json:"spelling"`
 	HasDocuments bool   `json:"has_documents,omitempty"`
 	ID           string `json:"id"`
 	Name         string `json:"name"`
@@ -29,18 +32,22 @@ type project struct {
 	Role         string `json:"role,omitempty"`
 }
 type block struct {
-	Version         int64  `json:"version"`
-	ReviewedVersion *int64 `json:"reviewed_version,omitempty"`
-	ID              string `json:"id"`
-	Source          string `json:"source"`
-	Target          string `json:"target"`
-	Status          string `json:"status"`
-	Suggestion      any    `json:"suggestion,omitempty"`
-	QA              any    `json:"qa,omitempty"`
-	Memory          any    `json:"memory,omitempty"`
-	Meta            any    `json:"meta,omitempty"`
+	ReviewJob       string            `json:"review_job,omitempty"`
+	ReviewQuestion  string            `json:"review_question,omitempty"`
+	Variations      map[string]string `json:"variations,omitempty"`
+	Version         int64             `json:"version"`
+	ReviewedVersion *int64            `json:"reviewed_version,omitempty"`
+	ID              string            `json:"id"`
+	Source          string            `json:"source"`
+	Target          string            `json:"target"`
+	Status          string            `json:"status"`
+	Suggestion      any               `json:"suggestion,omitempty"`
+	QA              any               `json:"qa,omitempty"`
+	Memory          any               `json:"memory,omitempty"`
+	Meta            any               `json:"meta,omitempty"`
 }
 type document struct {
+	Consistency []consistencyGroup `json:"consistency,omitempty"`
 	Divergences [][]string         `json:"divergences,omitempty"`
 	SourceLang  string             `json:"source_lang"`
 	TargetLang  string             `json:"target_lang"`
@@ -59,33 +66,41 @@ type document struct {
 	Progress    *editorialProgress `json:"progress,omitempty"`
 }
 type job struct {
-	ID               string  `json:"id"`
-	DocumentID       string  `json:"document_id"`
-	Kind             string  `json:"kind"`
-	Status           string  `json:"status"`
-	Progress         int     `json:"progress"`
-	Total            int     `json:"total"`
-	Error            string  `json:"error"`
-	Model            string  `json:"model"`
-	Section          string  `json:"section,omitempty"`
-	Started          int64   `json:"started,omitempty"`
-	Segment          int     `json:"segment,omitempty"`
-	SegmentStarted   int64   `json:"segment_started,omitempty"`
-	Phase            string  `json:"phase,omitempty"`
-	Preview          string  `json:"preview,omitempty"`
-	CompletedSeconds float64 `json:"completed_seconds,omitempty"`
-	Thinking         *bool   `json:"enable_thinking,omitempty"`
-	ScopeFirst       string  `json:"scope_first_id,omitempty"`
-	ResumeAvailable  bool    `json:"resume_available,omitempty"`
+	Diagnostics      json.RawMessage `json:"diagnostics,omitempty"`
+	Parent           string          `json:"parent_job,omitempty"`
+	Results          map[string]int  `json:"results,omitempty"`
+	ID               string          `json:"id"`
+	DocumentID       string          `json:"document_id"`
+	Kind             string          `json:"kind"`
+	Status           string          `json:"status"`
+	Progress         int             `json:"progress"`
+	Total            int             `json:"total"`
+	Error            string          `json:"error"`
+	Model            string          `json:"model"`
+	Section          string          `json:"section,omitempty"`
+	Started          int64           `json:"started,omitempty"`
+	Segment          int             `json:"segment,omitempty"`
+	SegmentStarted   int64           `json:"segment_started,omitempty"`
+	Phase            string          `json:"phase,omitempty"`
+	Preview          string          `json:"preview,omitempty"`
+	CompletedSeconds float64         `json:"completed_seconds,omitempty"`
+	Thinking         *bool           `json:"enable_thinking,omitempty"`
+	ScopeFirst       string          `json:"scope_first_id,omitempty"`
+	ResumeAvailable  bool            `json:"resume_available,omitempty"`
 }
 
 type jobOptions struct {
-	Delivery    string           `json:"delivery,omitempty"`
-	Revision    int64            `json:"revision,omitempty"`
-	Format      string           `json:"format,omitempty"`
-	MissingOnly bool             `json:"missing_only"`
-	Section     *documentSection `json:"section,omitempty"`
-	Thinking    *bool            `json:"enable_thinking,omitempty"`
+	Pipeline       bool             `json:"pipeline,omitempty"`
+	ReviewModel    string           `json:"review_model,omitempty"`
+	ReviewThinking *bool            `json:"review_thinking,omitempty"`
+	Sample         bool             `json:"sample,omitempty"`
+	Selection      []string         `json:"selection,omitempty"`
+	Delivery       string           `json:"delivery,omitempty"`
+	Revision       int64            `json:"revision,omitempty"`
+	Format         string           `json:"format,omitempty"`
+	MissingOnly    bool             `json:"missing_only"`
+	Section        *documentSection `json:"section,omitempty"`
+	Thinking       *bool            `json:"enable_thinking,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -158,6 +173,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("DELETE /api/collaborators/{email}", s.protected(s.removeCollaborator))
 	m.HandleFunc("GET /api/settings", s.protected(s.getWorkspaceSettings))
 	m.HandleFunc("PATCH /api/settings", s.protected(s.setWorkspaceSettings))
+	m.HandleFunc("POST /api/models/test", s.protected(s.testModel))
 	m.HandleFunc("GET /api/models", s.protected(s.listModels))
 	m.HandleFunc("POST /api/logout", s.protected(s.logout))
 	m.HandleFunc("GET /api/projects", s.protected(s.listProjects))
@@ -192,6 +208,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /api/glossaries/{glossary}/terms", s.protected(s.listTerms))
 	m.HandleFunc("GET /api/glossaries/{glossary}/terms/{term}/example", s.protected(s.termExample))
 	m.HandleFunc("POST /api/glossaries/{glossary}/terms", s.protected(s.addTerm))
+	m.HandleFunc("PATCH /api/glossaries/{glossary}/terms/{term}", s.protected(s.addTerm))
 	m.HandleFunc("DELETE /api/glossaries/{glossary}/terms/{term}", s.protected(s.deleteTerm))
 	m.HandleFunc("GET /api/memories", s.protected(s.listMemories))
 	m.HandleFunc("POST /api/memories", s.protected(s.createMemory))
@@ -209,10 +226,10 @@ func (s *server) routes() http.Handler {
 }
 
 func (s *server) listProjects(w http.ResponseWriter, r *http.Request, p principal) {
-	query := `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?)) ORDER BY created DESC`
+	query := `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id IN (SELECT project_id FROM members WHERE subject=? OR (subject='' AND email=?)) ORDER BY created DESC`
 	args := []any{p.Subject, p.Email}
 	if p.Owner {
-		query = `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects ORDER BY created DESC`
+		query = `SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects ORDER BY created DESC`
 		args = nil
 	}
 	rows, err := s.db.Query(query, args...)
@@ -223,7 +240,7 @@ func (s *server) listProjects(w http.ResponseWriter, r *http.Request, p principa
 	out := []project{}
 	for rows.Next() {
 		var x project
-		if err = rows.Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model, &x.HasDocuments); err != nil {
+		if err = rows.Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model, &x.Address, &x.Spelling, &x.ReviewModel, &x.HasDocuments); err != nil {
 			rows.Close()
 			dbError(w, err)
 			return
@@ -259,7 +276,7 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, p princip
 		return
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO projects(id,name,kind,context,tone,audience,source_lang,target_lang,model,created) VALUES(?,?,?,?,?,?,?,?,?,?)`, x.ID, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Model, now)
+	_, err = tx.Exec(`INSERT INTO projects(id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, x.ID, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Model, x.Address, x.Spelling, x.ReviewModel, now)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -291,7 +308,7 @@ func (s *server) getProject(w http.ResponseWriter, r *http.Request, p principal)
 		return
 	}
 	var x project
-	err := s.db.QueryRow(`SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id=?`, id).Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model, &x.HasDocuments)
+	err := s.db.QueryRow(`SELECT id,name,kind,context,tone,audience,source_lang,target_lang,model,address,spelling,review_model,EXISTS(SELECT 1 FROM documents d WHERE d.project_id=live_projects.id) FROM live_projects WHERE id=?`, id).Scan(&x.ID, &x.Name, &x.Kind, &x.Context, &x.Tone, &x.Audience, &x.SourceLang, &x.TargetLang, &x.Model, &x.Address, &x.Spelling, &x.ReviewModel, &x.HasDocuments)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -317,7 +334,7 @@ func (s *server) updateProject(w http.ResponseWriter, r *http.Request, p princip
 		writeError(w, 400, "invalid project fields")
 		return
 	}
-	result, err := s.db.Exec(`UPDATE projects SET name=?,kind=?,context=?,tone=?,audience=?,source_lang=?,target_lang=?,model=? WHERE id=? AND ((source_lang=? AND target_lang=?) OR NOT EXISTS(SELECT 1 FROM documents WHERE project_id=?))`, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Model, id, x.SourceLang, x.TargetLang, id)
+	result, err := s.db.Exec(`UPDATE projects SET name=?,kind=?,context=?,tone=?,audience=?,source_lang=?,target_lang=?,model=?,address=?,spelling=?,review_model=? WHERE id=? AND ((source_lang=? AND target_lang=?) OR NOT EXISTS(SELECT 1 FROM documents WHERE project_id=?))`, x.Name, x.Kind, x.Context, x.Tone, x.Audience, x.SourceLang, x.TargetLang, x.Model, x.Address, x.Spelling, x.ReviewModel, id, x.SourceLang, x.TargetLang, id)
 	if err == nil {
 		if n, _ := result.RowsAffected(); n == 0 {
 			writeError(w, 409, "Este projeto já tem documentos. Cria outro projeto para mudar as línguas.")
@@ -413,7 +430,20 @@ func (s *server) removeMember(w http.ResponseWriter, r *http.Request, p principa
 
 func (s *server) listDocuments(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("project")
-	query := "SELECT id,project_id,name,format,mode,status,blocks,source_lang,target_lang,pair_reason,revision FROM live_documents"
+	// The fallback is only for migrated documents and out-of-band writes.
+	// SQLite returns four counters even when the cache is cold.
+	query := `SELECT id,project_id,name,format,mode,status,
+ (SELECT counts FROM document_counts WHERE document_id=d.id),
+ CASE WHEN NOT EXISTS(SELECT 1 FROM document_counts WHERE document_id=d.id) THEN
+ (SELECT json_object('total',count(*),'translated',count(*) FILTER(WHERE filled),
+ 'approved',count(*) FILTER(WHERE filled AND state='approved'),
+ 'suggestions',count(*) FILTER(WHERE proposed AND state NOT IN ('approved','rejected')))
+ FROM (SELECT coalesce(value->>'status','') AS state,
+ trim(CASE WHEN value->>'$.meta.kind'='docx' THEN replace(replace(replace(replace(value->>'target','<b>',''),'</b>',''),'<i>',''),'</i>','') ELSE value->>'target' END,char(9,10,13,32,160))<>'' AS filled,
+ trim(value->>'$.suggestion.proposed')<>'' AS proposed FROM json_each(d.blocks)
+ WHERE trim(value->>'source',char(9,10,13,32,160))<>'' AND coalesce(value->>'status','')<>'protected'
+ AND coalesce(value->>'$.meta.kind','') NOT IN ('separator','code'))) END,
+ source_lang,target_lang,pair_reason,revision FROM live_documents d`
 	var args []any
 	if id != "" {
 		if !s.requireProject(w, p, id, false) {
@@ -432,24 +462,35 @@ func (s *server) listDocuments(w http.ResponseWriter, r *http.Request, p princip
 	}
 	defer rows.Close()
 	out := []document{}
+	var cold []int
 	for rows.Next() {
 		var d document
-		var raw string
-		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Name, &d.Format, &d.Mode, &d.Status, &raw, &d.SourceLang, &d.TargetLang, &d.PairReason, &d.Revision); err != nil {
+		var cached, fallback sql.NullString
+		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Name, &d.Format, &d.Mode, &d.Status, &cached, &fallback, &d.SourceLang, &d.TargetLang, &d.PairReason, &d.Revision); err != nil {
 			dbError(w, err)
 			return
 		}
-		progress, err := countSegments(raw)
-		if err != nil {
+		if !cached.Valid {
+			cold = append(cold, len(out))
+			cached = fallback
+		}
+		if err := json.Unmarshal([]byte(cached.String), &d.Progress); err != nil {
 			dbError(w, err)
 			return
 		}
-		d.Progress = &progress
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {
 		dbError(w, err)
 		return
+	}
+	for _, i := range cold {
+		d := out[i]
+		counts, _ := json.Marshal(d.Progress)
+		if _, err := s.db.Exec("INSERT OR IGNORE INTO document_counts SELECT id,? FROM documents WHERE id=? AND revision=?", string(counts), d.ID, d.Revision); err != nil {
+			dbError(w, err)
+			return
+		}
 	}
 	writeJSON(w, 200, out)
 }
@@ -551,9 +592,16 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 		target = ""
 	}
 	start := r.FormValue("start") == "true"
-	var model string
+	var model, reviewModel string
+	pipeline := mode == "translation" && r.FormValue("pipeline") == "true"
 	if start {
-		model, err = s.jobModel(projectID)
+		model, err = s.modelFor(projectID, mode == "review")
+		if err == nil && pipeline {
+			reviewModel, err = s.modelFor(projectID, true)
+			if val := strings.TrimSpace(r.FormValue("review_model")); val != "" {
+				reviewModel = val
+			}
+		}
 		if err != nil {
 			dbError(w, err)
 			return
@@ -586,7 +634,11 @@ func (s *server) createDocument(w http.ResponseWriter, r *http.Request, p princi
 		if mode == "review" {
 			kind = "review"
 		}
-		options := jobOptions{MissingOnly: true}
+		options := jobOptions{MissingOnly: true, Pipeline: pipeline, ReviewModel: reviewModel, Sample: r.FormValue("sample") == "true"}
+		if pipeline && r.FormValue("review_thinking") != "" {
+			v := r.FormValue("review_thinking") == "true"
+			options.ReviewThinking = &v
+		}
 		if value := r.FormValue("enable_thinking"); value != "" {
 			if !inSet(value, "true", "false") {
 				writeError(w, 400, "Opção de thinking inválida.")
@@ -635,7 +687,7 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	_ = json.Unmarshal([]byte(raw), &x.Blocks)
-	terms, err := s.rules(projectID)
+	terms, err := s.documentRules(id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -644,18 +696,13 @@ func (s *server) getDocument(w http.ResponseWriter, r *http.Request, p principal
 		if !editableBlock(b) {
 			continue
 		}
-		issues := checkedQA(b, x.Format, terms)
+		issues := checkedQA(id, b, x.Format, terms)
 		x.Blockers = append(x.Blockers, risks(b, issues, "final")...)
 		x.Blocks[i].QA = issues
-		if suggestion, ok := b.Suggestion.(map[string]any); ok {
-			if proposed, ok := suggestion["proposed"].(string); ok {
-				b.Target = proposed
-				b.QA = nil
-				suggestion["qa"] = checkedQA(b, x.Format, terms)
-			}
-		}
+		checkProposals(id, b, x.Format, terms)
 	}
 	x.Divergences = divergentTranslations(x.Blocks, x.Format)
+	x.Consistency = consistencyGroups(x.Blocks, x.Format, x.TargetLang, terms, x.Divergences)
 	if err = s.visibleBlockMemories(x.Blocks, id); err != nil {
 		dbError(w, err)
 		return
@@ -698,14 +745,14 @@ func (s *server) confirmDocument(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, 400, "Decisão inválida.")
 		return
 	}
-	terms, err := s.rules(projectID)
+	terms, err := s.documentRules(id)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	status, action := "ready", "confirm_import"
 	if needsPairs(blocks) {
-		if revision != decision.Revision || !alignPairs(blocks, decision.Pairs, decision.Pending, format, terms) {
+		if revision != decision.Revision || !alignPairs(id, blocks, decision.Pairs, decision.Pending, format, terms) {
 			writeError(w, 409, "Confirma cada par uma única vez na versão atual ou assinala as lacunas.")
 			return
 		}
@@ -769,12 +816,14 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		BaseTarget  *string `json:"base_target"`
 		BaseStatus  *string `json:"base_status"`
 		Proposal    *string `json:"proposal"`
+		IssueID     string  `json:"issue_id"`
+		Replacement *string `json:"replacement"`
 		QAID        string  `json:"qa_id"`
 		QAIndex     int     `json:"qa_index"`
 		QAMessage   *string `json:"qa_message"`
 		Reason      string  `json:"reason"`
 	}
-	if decode(r, &input) != nil || !inSet(input.Action, "edit", "approve", "reject_suggestion", "accept_suggestion", "apply_suggestion", "dismiss_qa") {
+	if decode(r, &input) != nil || !inSet(input.Action, "edit", "approve", "reject_suggestion", "accept_suggestion", "apply_suggestion", "dismiss_qa", "accept_variation") {
 		writeError(w, 400, "Ação de edição inválida.")
 		return
 	}
@@ -822,9 +871,36 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 	}
 	before, oldStatus := item.Target, item.Status
 	suggestion, _ := item.Suggestion.(map[string]any)
-	if oldStatus == "approved" || oldStatus == "rejected" {
+	if (oldStatus == "approved" || oldStatus == "rejected") && input.Action != "accept_variation" {
 		suggestion = nil
 		item.Suggestion = nil
+	}
+	baseVersion := item.Version
+	var reviewJob string
+	var pending []map[string]any
+	if inSet(input.Action, "apply_suggestion", "accept_suggestion", "reject_suggestion") {
+		pending = reviewIssues(suggestion)
+		if len(pending) > 0 || input.IssueID != "" {
+			suggestion = nil
+			for _, issue := range pending {
+				if issue["id"] == input.IssueID {
+					suggestion = issue
+					break
+				}
+			}
+			if suggestion == nil || input.BaseVersion == nil {
+				writeError(w, 409, "Seleciona um problema da versão atual.")
+				return
+			}
+			reviewJob, _ = suggestion["job_id"].(string)
+			if input.Action == "reject_suggestion" && serious(suggestion) && strings.TrimSpace(input.Reason) == "" {
+				writeError(w, 400, "Justifica a rejeição desta proposta grave.")
+				return
+			}
+		}
+	} else if input.IssueID != "" || input.Replacement != nil {
+		writeError(w, 400, "Ação incompatível com a proposta.")
+		return
 	}
 	if input.Proposal != nil && (suggestion == nil || suggestion["proposed"] != *input.Proposal) {
 		writeError(w, 409, "A proposta foi atualizada.")
@@ -836,7 +912,16 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 	}
 	if input.Action == "accept_suggestion" || input.Action == "apply_suggestion" {
 		proposed, _ := suggestion["proposed"].(string)
-		if proposed == "" {
+		if input.Replacement != nil {
+			anchor, _ := suggestion["before"].(string)
+			pos := strings.Index(before, anchor)
+			if len(pending) == 0 || len(*input.Replacement) > 16384 || anchor == "" || pos < 0 || strings.Contains(before[pos+1:], anchor) || *input.Replacement == anchor {
+				writeError(w, 409, "Confirma o trecho e a alteração.")
+				return
+			}
+			proposed = strings.Replace(before, anchor, *input.Replacement, 1)
+		}
+		if strings.TrimSpace(proposed) == "" {
 			writeError(w, 409, "Esta sugestão já foi resolvida.")
 			return
 		}
@@ -856,13 +941,39 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		}
 		item.Suggestion = nil
 		item.Status = "edited"
-	} else if input.Action == "dismiss_qa" {
-		terms, err := s.rules(projectID)
+	} else if input.Action == "accept_variation" {
+		terms, err := s.documentRules(id)
 		if err != nil {
 			dbError(w, err)
 			return
 		}
-		items := checkedQA(*item, format, terms)
+		var lang string
+		if err = s.db.QueryRow("SELECT target_lang FROM live_documents WHERE id=?", id).Scan(&lang); err != nil {
+			dbError(w, err)
+			return
+		}
+		allowed := false
+		for _, g := range consistencyGroups(blocks, format, lang, terms, divergentTranslations(blocks, format)) {
+			if g.ID == input.QAID && g.Blocks[0] == item.ID && !g.Accepted {
+				allowed = true
+				break
+			}
+		}
+		if !allowed || strings.TrimSpace(input.Reason) == "" {
+			writeError(w, 409, "Confere a divergência e indica o motivo.")
+			return
+		}
+		if item.Variations == nil {
+			item.Variations = map[string]string{}
+		}
+		item.Variations[input.QAID] = strings.TrimSpace(input.Reason)
+	} else if input.Action == "dismiss_qa" {
+		terms, err := s.documentRules(id)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		items := checkedQA(id, *item, format, terms)
 		item.QA = items
 		if input.QAIndex < 0 || input.QAIndex >= len(items) || strings.TrimSpace(input.Reason) == "" {
 			writeError(w, 400, "warning and reason required")
@@ -882,6 +993,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, 400, "É necessário identificar o autor.")
 			return
 		}
+		warning["decision_version"] = item.Version
 		warning["actor"] = p.Subject
 		warning["decided_at"] = time.Now().Unix()
 		warning["dismissed"] = true
@@ -901,12 +1013,12 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		}
 	}
 	if inSet(input.Action, "edit", "approve", "accept_suggestion", "apply_suggestion") {
-		terms, err := s.rules(projectID)
+		terms, err := s.documentRules(id)
 		if err != nil {
 			dbError(w, err)
 			return
 		}
-		issues := checkedQA(*item, format, terms)
+		issues := checkedQA(id, *item, format, terms)
 		if input.Action != "edit" {
 			action := "apply"
 			if input.Action == "approve" {
@@ -922,6 +1034,18 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 			item.Version++
 		}
 		item.QA = issues
+	}
+	if len(pending) > 0 {
+		remainingIssues(item, pending, input.IssueID, before, baseVersion)
+		terms, err := s.documentRules(id)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		checkProposals(id, *item, format, terms)
+	}
+	if input.Action == "approve" || before != item.Target {
+		item.ReviewQuestion = ""
 	}
 	updated, _ := json.Marshal(blocks)
 	tx, err := s.db.Begin()
@@ -939,7 +1063,7 @@ func (s *server) updateBlock(w http.ResponseWriter, r *http.Request, p principal
 		writeError(w, 409, "O documento mudou durante a gravação. Tenta novamente.")
 		return
 	}
-	_, err = tx.Exec("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created,reason) VALUES(?,?,?,?,?,?,?,?)", id, item.ID, p.Subject, input.Action, before, item.Target, time.Now().Unix(), strings.TrimSpace(input.Reason))
+	_, err = tx.Exec("INSERT INTO changes(document_id,block_id,actor,action,before_text,after_text,created,reason,issue_id,review_job,base_version) VALUES(?,?,?,?,?,?,?,?,?,?,?)", id, item.ID, p.Subject, input.Action, before, item.Target, time.Now().Unix(), strings.TrimSpace(input.Reason), input.IssueID, reviewJob, baseVersion)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -963,7 +1087,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request, p principal) {
 	if !s.requireProject(w, p, projectID, false) {
 		return
 	}
-	rows, err := s.db.Query(`SELECT block_id,actor,action,before_text,after_text,created,reason, COALESCE((SELECT email FROM members WHERE project_id=? AND subject=changes.actor LIMIT 1),'') FROM changes WHERE document_id=? ORDER BY id DESC LIMIT 5000`, projectID, id)
+	rows, err := s.db.Query(`SELECT block_id,actor,action,before_text,after_text,created,reason,issue_id,review_job,base_version, COALESCE((SELECT email FROM members WHERE project_id=? AND subject=changes.actor LIMIT 1),'') FROM changes WHERE document_id=? ORDER BY id DESC LIMIT 5000`, projectID, id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -971,13 +1095,13 @@ func (s *server) history(w http.ResponseWriter, r *http.Request, p principal) {
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var b, a, act, before, after, reason, label string
-		var created int64
-		if rows.Scan(&b, &a, &act, &before, &after, &created, &reason, &label) == nil {
+		var b, a, act, before, after, reason, label, issue, job string
+		var created, version int64
+		if rows.Scan(&b, &a, &act, &before, &after, &created, &reason, &issue, &job, &version, &label) == nil {
 			if strings.HasPrefix(a, "model:") {
 				label = "Modelo · " + strings.TrimPrefix(a, "model:")
 			}
-			out = append(out, map[string]any{"block_id": b, "actor": a, "actor_label": label, "reason": reason, "action": act, "before": before, "after": after, "created": created})
+			out = append(out, map[string]any{"block_id": b, "actor": a, "actor_label": label, "reason": reason, "issue_id": issue, "review_job": job, "base_version": version, "action": act, "before": before, "after": after, "created": created})
 		}
 	}
 	writeJSON(w, 200, out)
@@ -994,20 +1118,23 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	var input struct {
-		Kind        string `json:"kind"`
-		Delivery    string `json:"delivery"`
-		Revision    *int64 `json:"revision"`
-		Model       string `json:"model"`
-		Format      string `json:"format"`
-		MissingOnly bool   `json:"missing_only"`
-		SectionID   string `json:"section_id"`
-		Range       *struct {
+		ReviewModel    string `json:"review_model"`
+		ReviewThinking *bool  `json:"review_thinking"`
+		Sample         bool   `json:"sample"`
+		Kind           string `json:"kind"`
+		Delivery       string `json:"delivery"`
+		Revision       *int64 `json:"revision"`
+		Model          string `json:"model"`
+		Format         string `json:"format"`
+		MissingOnly    bool   `json:"missing_only"`
+		SectionID      string `json:"section_id"`
+		Range          *struct {
 			FirstID string `json:"first_id"`
 			LastID  string `json:"last_id"`
 		} `json:"range"`
 		Thinking *bool `json:"enable_thinking"`
 	}
-	if decode(r, &input) != nil || !inSet(input.Kind, "translate", "review", "export") {
+	if decode(r, &input) != nil || !inSet(input.Kind, "translate", "translate_review", "review", "export") {
 		writeError(w, 400, "invalid job kind")
 		return
 	}
@@ -1021,11 +1148,30 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 409, "Conclui a importação antes de iniciar a tarefa.")
 		return
 	}
+	pipeline := input.Kind == "translate_review"
+	if pipeline {
+		input.Kind = "translate"
+		input.MissingOnly = true
+	}
 	if input.Kind == "translate" && mode != "translation" {
 		writeError(w, 400, "Este documento foi importado para revisão.")
 		return
 	}
-	options := jobOptions{Format: input.Format, MissingOnly: input.MissingOnly, Thinking: input.Thinking}
+	options := jobOptions{Format: input.Format, MissingOnly: input.MissingOnly, Thinking: input.Thinking, Sample: input.Sample, Pipeline: pipeline}
+	if pipeline {
+		options.ReviewModel = strings.TrimSpace(input.ReviewModel)
+		options.ReviewThinking = input.ReviewThinking
+		if options.ReviewModel == "" {
+			options.ReviewModel, err = s.modelFor(projectID, true)
+			if err != nil {
+				dbError(w, err)
+				return
+			}
+			if options.ReviewModel == "" {
+				options.ReviewModel = input.Model
+			}
+		}
+	}
 	if pairReason != "" && (input.Kind != "export" || input.Delivery == "final") {
 		conflict(w, []blocker{{"languages", "", "confirm", pairReason + " Confirma as línguas."}})
 		return
@@ -1054,7 +1200,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	total := 0
-	if input.Kind == "review" || input.Kind == "export" || input.SectionID != "" || input.Range != nil {
+	{
 		var raw string
 		if err = s.db.QueryRow("SELECT blocks FROM live_documents WHERE id=?", id).Scan(&raw); err != nil {
 			dbError(w, err)
@@ -1084,7 +1230,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 			blocks = segments[options.Section.Index:options.Section.End]
 		}
 		if input.Kind == "export" {
-			terms, err := s.rules(projectID)
+			terms, err := s.documentRules(id)
 			if err != nil {
 				dbError(w, err)
 				return
@@ -1092,7 +1238,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 			var reasons []blocker
 			for _, b := range blocks {
 				if editableBlock(b) {
-					reasons = append(reasons, risks(b, checkedQA(b, format, terms), options.Delivery)...)
+					reasons = append(reasons, risks(b, checkedQA(id, b, format, terms), options.Delivery)...)
 				}
 			}
 			if len(reasons) > 0 {
@@ -1101,6 +1247,18 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 			}
 		}
 		progress := blockProgress(blocks)
+		if input.Kind != "export" {
+			for _, b := range blocks {
+				if editableBlock(b) {
+					options.Selection = append(options.Selection, b.ID)
+				}
+			}
+		}
+		if pipeline && progress.Translated == progress.Total {
+			input.Kind = "review"
+			input.Model, options.Thinking = options.ReviewModel, options.ReviewThinking
+			options.Pipeline = false
+		}
 		if missing := progress.Total - progress.Translated; input.Kind != "translate" && missing > 0 {
 			where := "no documento"
 			if options.Section != nil {
@@ -1115,8 +1273,16 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		}
 		if input.Kind == "review" {
 			total = progress.Total - progress.Approved
-		} else if input.Kind == "translate" && options.MissingOnly {
-			total = progress.Total - progress.Translated
+		} else if input.Kind == "translate" {
+			for _, b := range blocks {
+				if editableBlock(b) && (strings.TrimSpace(plainTarget(b.Target, format)) == "" || (!options.MissingOnly && !inSet(b.Status, "approved", "edited"))) {
+					total++
+				}
+			}
+		}
+		if input.Kind != "export" && total == 0 {
+			writeError(w, 409, "Não há trabalho nesta seleção. Os segmentos elegíveis já estão preenchidos ou aprovados.")
+			return
 		}
 	}
 	if input.Kind == "export" && !inSet(input.Format, "txt", "md", "docx") {
@@ -1124,7 +1290,7 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	if input.Kind != "export" && input.Model == "" {
-		input.Model, err = s.jobModel(projectID)
+		input.Model, err = s.modelFor(projectID, input.Kind == "review")
 		if err != nil {
 			dbError(w, err)
 			return
@@ -1139,8 +1305,8 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request, p principal) 
 	now := time.Now().Unix()
 	// Do not queue the same operation twice from different sessions.
 	result, err := s.db.Exec(`INSERT INTO jobs(id,project_id,document_id,kind,model,options,total,created,updated)
-	  SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM live_documents WHERE id=? AND revision=?) AND NOT EXISTS (SELECT 1 FROM jobs WHERE document_id=? AND status IN ('queued','running','waiting_import') AND kind=?)`,
-		jobID, projectID, id, input.Kind, input.Model, string(rawOptions), total, now, now, id, revision, id, input.Kind)
+	  SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM live_documents WHERE id=? AND revision=?) AND NOT EXISTS (SELECT 1 FROM jobs WHERE document_id=? AND status IN ('queued','running','waiting_import','paused') AND (kind=? OR (? AND kind IN ('translate','review')) OR (? AND (json_extract(options,'$.pipeline')=1 OR json_extract(options,'$.parent_job') IS NOT NULL))))`,
+		jobID, projectID, id, input.Kind, input.Model, string(rawOptions), total, now, now, id, revision, id, input.Kind, pipeline, input.Kind != "export")
 	if err != nil {
 		dbError(w, err)
 		return
@@ -1166,8 +1332,10 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 		COALESCE(a.started,0),COALESCE(a.segment,0),COALESCE(a.segment_started,0),COALESCE(a.phase,''),COALESCE(a.preview,''),COALESCE(a.completed_seconds,0),
 		COALESCE(a.thinking,json_extract(j.options,'$.enable_thinking')),
 		COALESCE(json_extract(j.options,'$.section.id'),''),
-		j.status='failed' AND j.kind IN ('translate','review') AND (j.progress=0 OR COALESCE(json_type(j.options,'$.blocks')='array',0))
-		FROM jobs j LEFT JOIN job_activity a ON a.job_id=j.id WHERE j.document_id=? ORDER BY j.created DESC,j.rowid DESC LIMIT 30`, id)
+		j.status IN ('failed','paused') AND j.kind IN ('translate','review') AND (j.progress=0 OR COALESCE(json_type(j.options,'$.blocks')='array',0))
+        ,coalesce(a.diagnostics,'{}'),coalesce(json_extract(j.options,'$.parent_job'),''),
+        (SELECT json_group_object(outcome,n) FROM (SELECT outcome,count(*) n FROM job_results WHERE job_id=j.id GROUP BY outcome))
+        FROM jobs j LEFT JOIN job_activity a ON a.job_id=j.id WHERE j.document_id=? ORDER BY j.created DESC,j.rowid DESC LIMIT 30`, id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -1176,7 +1344,13 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request, p principal) {
 	out := []job{}
 	for rows.Next() {
 		var x job
-		if err := rows.Scan(&x.ID, &x.DocumentID, &x.Kind, &x.Status, &x.Progress, &x.Total, &x.Error, &x.Model, &x.Section, &x.Started, &x.Segment, &x.SegmentStarted, &x.Phase, &x.Preview, &x.CompletedSeconds, &x.Thinking, &x.ScopeFirst, &x.ResumeAvailable); err != nil {
+		var results, diagnostics string
+		if err := rows.Scan(&x.ID, &x.DocumentID, &x.Kind, &x.Status, &x.Progress, &x.Total, &x.Error, &x.Model, &x.Section, &x.Started, &x.Segment, &x.SegmentStarted, &x.Phase, &x.Preview, &x.CompletedSeconds, &x.Thinking, &x.ScopeFirst, &x.ResumeAvailable, &diagnostics, &x.Parent, &results); err != nil {
+			dbError(w, err)
+			return
+		}
+		x.Diagnostics = json.RawMessage(diagnostics)
+		if err = json.Unmarshal([]byte(results), &x.Results); err != nil {
 			dbError(w, err)
 			return
 		}
@@ -1205,7 +1379,7 @@ func (s *server) resumeJob(w http.ResponseWriter, r *http.Request, p principal) 
 	}
 	// Reuse the saved work list and cursor so completed segments keep their history.
 	result, err := s.db.Exec(`UPDATE jobs AS j SET status='queued',error='',updated=unixepoch()
-	 WHERE j.id=? AND j.status='failed' AND j.kind IN ('translate','review')
+	 WHERE j.id=? AND j.status IN ('failed','paused') AND j.kind IN ('translate','review')
 	 AND (j.progress=0 OR json_type(j.options,'$.blocks')='array')
 	 AND EXISTS (SELECT 1 FROM live_documents d WHERE d.id=j.document_id AND d.status='ready' AND d.pair_reason='')
 	 AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.document_id=j.document_id AND
@@ -1236,7 +1410,7 @@ func (s *server) cancelJob(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec("UPDATE jobs SET status='cancelled',updated=? WHERE id=? AND status IN ('queued','running')", time.Now().Unix(), id)
+	result, err := tx.Exec("UPDATE jobs SET status='cancelled',updated=? WHERE id=? AND status IN ('queued','running','paused')", time.Now().Unix(), id)
 	if err != nil {
 		dbError(w, err)
 		return

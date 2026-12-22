@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import review_contract
+import pipeline
 import hashlib
 import html
 from html.parser import HTMLParser
@@ -13,12 +15,12 @@ import re
 import sqlite3
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+from omlx import Activity, CompletionLimitError, ContextLimitError, chat
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
+from prompt_context import References, guidance as prompt_guidance, budget
 from text_layout import text_blocks, render_text
 from xml.etree import ElementTree as ET
 
@@ -261,7 +263,7 @@ def emphasis_changed(original, target):
 def formatting_warning():
     return {
         "type": "formatting",
-        "message": "Confere a ênfase do original e da tradução.",
+        "message": "A ênfase do original pode não ter sido preservada.",
     }
 
 
@@ -281,7 +283,7 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         ]
         originals = [b for b in source if editable_block(b)]
         targets = [b for b in target if editable_block(b)]
-        terms = relevant_terms(db, document["project_id"])
+        terms = relevant_terms(db, document["id"])
         mismatch = len(originals) != len(targets)
         if mismatch:
             position = min(len(originals), len(targets)) + 1
@@ -325,6 +327,7 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                     meta["rich_source"], b["target"]
                 ):
                     b["qa"].append(formatting_warning())
+            scope_issues(document["id"], b, b.get("qa", []), b["target"])
         for original in originals[len(targets) :]:
             original.update(id="unmatched-" + original["id"], status="protected")
             original["meta"]["unmatched"] = "source"
@@ -353,6 +356,7 @@ def import_document(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 document["id"],
             ),
         )
+        store_counts(db, document["id"], progress_counts(source))
         if status == "ready":
             db.execute(
                 "UPDATE jobs SET status='queued',updated=? WHERE document_id=? AND status='waiting_import'",
@@ -368,10 +372,10 @@ def editable_block(block: dict) -> bool:
     )
 
 
-def relevant_terms(db: sqlite3.Connection, project_id: str) -> list[dict]:
+def relevant_terms(db: sqlite3.Connection, document_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT source,target,alternatives,mode FROM live_glossary_terms WHERE glossary_id IN (SELECT a.glossary_id FROM project_glossaries a JOIN live_glossaries g ON g.id=a.glossary_id WHERE a.project_id=?)",
-        (project_id,),
+        "SELECT id,version,source,target,alternatives,mode FROM document_rules WHERE document_id=? AND NOT ambiguous ORDER BY id",
+        (document_id,),
     )
     return [
         {**dict(row), "alternatives": json.loads(row["alternatives"] or "[]") or []}
@@ -382,13 +386,22 @@ def relevant_terms(db: sqlite3.Connection, project_id: str) -> list[dict]:
 def memory_matches(
     db: sqlite3.Connection, project_id: str, source: str, src_lang: str, dst_lang: str
 ) -> list[dict]:
+    digest = normalized_hash(source)
     rows = db.execute(
-        """SELECT e.id,e.source,e.target,e.origin_document,m.name FROM live_entries e JOIN live_memories m ON m.id=e.memory_id
-        WHERE e.memory_id IN (SELECT memory_id FROM project_memories WHERE project_id=?)
-          AND e.source_lang=? AND e.target_lang=? AND e.source_hash=? ORDER BY e.created DESC LIMIT 20""",
-        (project_id, src_lang, dst_lang, normalized_hash(source)),
+        """SELECT e.id,e.source,e.target,e.origin_document,m.name,e.source_hash=? AS exact
+        FROM project_memories a JOIN live_memories m ON m.id=a.memory_id
+        JOIN live_entries e ON e.memory_id=m.id JOIN memory_validations v ON v.entry_id=e.id
+        WHERE a.project_id=? AND e.source_lang=? AND e.target_lang=? AND (e.source_hash=? OR instr(?,e.source)>0)
+        ORDER BY exact DESC,length(e.source) DESC,e.created DESC,e.id""",
+        (digest, project_id, src_lang, dst_lang, digest, source),
     )
-    return [dict(row) for row in rows]
+    matches = []
+    for row in rows:
+        if row["exact"] or contains_term(source, row["source"]):
+            matches.append(dict(row))
+            if len(matches) == 8:
+                break
+    return matches
 
 
 contract = Path(__file__).with_name("quality.json")
@@ -402,10 +415,12 @@ URLS = PATTERNS["url"]
 PLACEHOLDERS = PATTERNS["placeholder"]
 
 
-def number_tokens(text: str) -> list[str]:
-    text = PLACEHOLDERS.sub(" ", URLS.sub(" ", text))
+def number_tokens(text):
+    for name in ("url", "email", "identifier", "placeholder"):
+        text = PATTERNS[name].sub(" ", text)
     tokens = []
-    for match in NUMBERS.finditer(text):
+    matches = list(NUMBERS.finditer(text))
+    for match in matches:
         start, end = match.start(2), match.end()
         before, after = text[max(0, start - 1) : start], text[end : end + 1]
         suffix = match[3] or ""
@@ -415,25 +430,85 @@ def number_tokens(text: str) -> list[str]:
             if match.start(3) <= match.end(2):
                 continue
             suffix = ""
-        tokens.append(
-            match[2].replace("−", "-").replace(",", ".") + (match[1] or "") + suffix
-        )
+            end = match.end(2)
+        amount = re.sub("[   ]", "", match[2]).replace("−", "-")
+        ambiguous = bool(re.fullmatch(r"[+-]?[0-9]{1,3}[.,][0-9]{3}", amount))
+        if "," in amount and "." in amount:
+            amount = amount.replace(
+                "," if amount.rfind(".") > amount.rfind(",") else ".", ""
+            )
+        value = amount.replace(",", ".") + (match[1] or "") + suffix
+        start = match.start()
+        label = re.search(r"(?:^|[^\w])([A-Z])\s*$", text[max(0, start - 16) : start])
+        if label and len(matches) > 1:
+            value = label[1] + "=" + value
+            start = max(0, start - 16) + label.start(1)
+        tokens.append((text[start:end], value, ambiguous))
     return tokens
 
 
+def token_diff(code, source, target):
+    def tokens(text):
+        if code == "number":
+            return number_tokens(text)
+        return [(v, v, False) for v in sorted(PATTERNS[code].findall(text))]
+
+    from itertools import zip_longest
+
+    for i, (a, b) in enumerate(
+        zip_longest(tokens(source), tokens(target), fillvalue=("", "", False)), 1
+    ):
+        kind = code
+        if a[1] == b[1]:
+            if not a[2] or a[0] == b[0]:
+                continue
+            kind = "ambiguous"
+        title = {
+            "number": "Número",
+            "ambiguous": "Separador numérico ambíguo",
+            "placeholder": "Variável",
+            "identifier": "Identificador",
+            "url": "Ligação",
+            "email": "Endereço",
+        }[kind]
+        index = 0 if kind == "ambiguous" else 1
+        key = hashlib.sha256((a[index] + "\0" + b[index]).encode()).hexdigest()
+        yield {
+            "type": kind,
+            "severity": "critical" if kind == "placeholder" else "major",
+            "id": f"{kind}:2:{i}:{key}",
+            "occurrence": i,
+            "original": a[0],
+            "translation": b[0],
+            "message": f"{title} · original [{a[0]}], tradução [{b[0]}].",
+        }
+
+
 def contains_term(text, term):
+    def word(char):
+        return bool(char) and (
+            char.isnumeric()
+            or unicodedata.category(char).startswith("M")
+            or (
+                char.isalpha()
+                and not unicodedata.name(char, "").startswith(
+                    ("CJK ", "HIRAGANA ", "KATAKANA ")
+                )
+            )
+        )
+
     if not term:
         return False
-    return (
-        re.search(
-            (r"(?<!\w)" if term[0].isalnum() else "")
-            + re.escape(term)
-            + (r"(?!\w)" if term[-1].isalnum() else ""),
-            text,
-            re.I,
-        )
-        is not None
-    )
+    text, term = text.lower(), term.lower()
+    start = text.find(term)
+    while start >= 0:
+        end = start + len(term)
+        if not (start and word(text[start - 1]) and word(term[0])) and not (
+            word(text[end : end + 1]) and word(term[-1])
+        ):
+            return True
+        start = text.find(term, start + 1)
+    return False
 
 
 def qa(
@@ -466,39 +541,8 @@ def qa(
                 "message": "A tradução introduziu uma divisão de parágrafo.",
             }
         )
-    for label, left, right in (
-        ("number", number_tokens(source), number_tokens(target)),
-        ("url", URLS.findall(source), URLS.findall(target)),
-        ("placeholder", PLACEHOLDERS.findall(source), PLACEHOLDERS.findall(target)),
-        (
-            "identifier",
-            PATTERNS["identifier"].findall(source),
-            PATTERNS["identifier"].findall(target),
-        ),
-    ):
-        if label != "number":
-            left.sort()
-            right.sort()
-        if left != right:
-            separator = ";" if label == "number" else " "
-            title = {
-                "number": "number",
-                "placeholder": "Variável",
-                "identifier": "Identificador",
-                "url": "Ligação",
-            }[label]
-            warnings.append(
-                {
-                    "type": label,
-                    "severity": "critical" if label == "placeholder" else "major",
-                    "id": label
-                    + ":1:"
-                    + separator.join(left)
-                    + "|"
-                    + separator.join(right),
-                    "message": f"{title}: original [{' '.join(left)}]; tradução [{' '.join(right)}].",
-                }
-            )
+    for code in ("number", "url", "email", "placeholder", "identifier"):
+        warnings.extend(token_diff(code, source, target))
     for term in terms:
         if not contains_term(source, term["source"]):
             continue
@@ -519,204 +563,14 @@ def qa(
                     + "|"
                     + term["source"]
                     + "|"
-                    + ",".join(allowed),
+                    + ",".join(allowed)
+                    + (f"\0{term['id']}:{term['version']}" if term.get("id") else ""),
                     "message": f"Evita o termo proibido «{term['target']}»."
                     if forbidden
                     else f"Verifica o termo «{term['source']}». Esperado {', '.join(allowed)}.",
                 }
             )
     return warnings
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        raise ValueError("oMLX returned a redirect; external inference is refused")
-
-
-def local_model_url() -> str:
-    value = os.getenv("OMLX_BASE_URL", "http://host.docker.internal:8000/v1").rstrip(
-        "/"
-    )
-    parsed = urllib.parse.urlparse(value)
-    if parsed.scheme != "http" or parsed.hostname not in {
-        "host.docker.internal",
-        "localhost",
-        "127.0.0.1",
-    }:
-        raise ValueError("OMLX_BASE_URL must point to the local Mac host")
-    return value
-
-
-class CompletionLimitError(ValueError):
-    """The input or output did not fit in one completion."""
-
-
-class ContextLimitError(CompletionLimitError):
-    """The provider rejected the size of the input context."""
-
-
-def completion_error(body: object, status: int | None = None) -> Exception:
-    detail = (
-        (body.get("error") or body.get("detail")) if isinstance(body, dict) else None
-    )
-    code = detail.get("code") if isinstance(detail, dict) else None
-    message = detail.get("message") if isinstance(detail, dict) else detail
-    label = f"oMLX HTTP {status}" if status else "oMLX"
-    if code == "context_length_exceeded" or (
-        isinstance(message, str) and "prompt is too long" in message.lower()
-    ):
-        return ContextLimitError(
-            message
-            if isinstance(message, str) and message
-            else "O pedido excedeu a janela de contexto do modelo."
-        )
-    if not isinstance(message, str) or not message.strip():
-        return RuntimeError(f"{label} devolveu um erro sem descrição.")
-    return RuntimeError(f"{label}: {message[:800]}")
-
-
-Activity = Callable[[str, str], None]
-
-
-def stream_events(response):
-    data = []
-    for raw in response:
-        line = raw.decode("utf-8").rstrip("\r\n")
-        if line.startswith("data:"):
-            data.append(line[5:].lstrip(" "))
-        elif not line and data:
-            yield "\n".join(data)
-            data.clear()
-    if data:
-        yield "\n".join(data)
-
-
-def stream_completion(response, activity: Activity | None, json_output: bool) -> dict:
-    parts = []
-    reason = None
-    preview = prefix = ""
-    for event in stream_events(response):
-        if event == "[DONE]":
-            break
-        try:
-            frame = json.loads(event)
-        except ValueError as error:
-            raise ValueError(
-                "O oMLX enviou um evento de streaming incompleto ou inválido."
-            ) from error
-        if not isinstance(frame, dict):
-            raise ValueError("O oMLX enviou um evento de streaming inválido.")
-        if "error" in frame or "detail" in frame:
-            raise completion_error(frame)
-        choices = frame.get("choices")
-        if not choices:  # Usage and timing frames have no choice.
-            continue
-        choice = choices[0]
-        delta = choice.get("delta") or {}
-        if delta.get("refusal"):
-            raise ValueError("O modelo recusou o pedido.")
-        if delta.get("reasoning_content") and activity:
-            activity("processing", "")
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            parts.append(content)
-            if activity:
-                # Only expose ordinary translation text. Review JSON and inline
-                # reasoning wrappers are handled after the response is complete.
-                prefix = (prefix + content).lstrip()[:12]
-                preview = (preview + content)[-1200:]
-                hidden = (
-                    not prefix
-                    or prefix.startswith(("{", "<think"))
-                    or "<think>".startswith(prefix)
-                )
-                activity("generating", "" if json_output or hidden else preview)
-        if choice.get("finish_reason"):
-            reason = choice["finish_reason"]
-    if reason is None:
-        raise ValueError(
-            "A ligação ao oMLX terminou antes de o segmento estar concluído."
-        )
-    return {
-        "choices": [{"finish_reason": reason, "message": {"content": "".join(parts)}}]
-    }
-
-
-def chat(
-    model: str,
-    system: str,
-    user: str,
-    *,
-    json_output: bool = False,
-    thinking: bool | None = None,
-    activity: Activity | None = None,
-) -> str:
-    endpoint = local_model_url() + "/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "temperature": 0.2,
-        "stream": True,
-    }
-    if thinking is not None:
-        payload["chat_template_kwargs"] = {"enable_thinking": thinking}
-    if json_output:
-        payload["response_format"] = {"type": "json_object"}
-    headers = {"Content-Type": "application/json"}
-    if key := os.getenv("OMLX_API_KEY"):
-        headers["Authorization"] = "Bearer " + key
-    elif urllib.parse.urlparse(endpoint).hostname == "host.docker.internal":
-        raise ValueError("OMLX_API_KEY is required for the Docker-to-host connection")
-    request = urllib.request.Request(
-        endpoint, json.dumps(payload).encode(), headers=headers, method="POST"
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
-    if activity:
-        activity("waiting", "")
-    try:
-        with opener.open(
-            request, timeout=int(os.getenv("OMLX_TIMEOUT_SECONDS", "600"))
-        ) as response:
-            media_type = getattr(response, "headers", {}).get("Content-Type", "")
-            if media_type.partition(";")[0].strip().lower() == "text/event-stream":
-                body = stream_completion(response, activity, json_output)
-            else:
-                body = json.load(response)
-    except urllib.error.HTTPError as error:
-        with error:
-            try:
-                body = json.loads(error.read(16384))
-            except ValueError:
-                body = {}
-        raise completion_error(body, error.code) from error
-    if isinstance(body, dict) and ("error" in body or "detail" in body):
-        raise completion_error(body)
-    choices = body.get("choices") if isinstance(body, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ValueError("A resposta do oMLX não contém uma escolha de chat.")
-    choice = choices[0]
-    reason = choice.get("finish_reason")
-    if reason == "length":
-        raise CompletionLimitError("O limite de tokens interrompeu a resposta.")
-    if reason not in (None, "stop"):
-        raise ValueError(f"A resposta do oMLX foi interrompida ({reason}).")
-    message = choice.get("message")
-    if not isinstance(message, dict):
-        raise ValueError("A resposta do oMLX não contém uma mensagem.")
-    if message.get("refusal"):
-        raise ValueError(f"O pedido foi recusado: {str(message['refusal'])[:600]}")
-    content = message.get("content")
-    if isinstance(content, str) and content.lstrip().startswith("<think>"):
-        _, end, content = content.partition("</think>")
-        if not end:
-            content = ""
-        content = content.lstrip()
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("O oMLX devolveu uma mensagem sem texto final.")
-    return content
 
 
 def split_passage(text: str, rich_text: bool) -> tuple[str, str, str] | None:
@@ -728,7 +582,7 @@ def split_passage(text: str, rich_text: bool) -> tuple[str, str, str] | None:
         sentence = text[match.start() - 1] in ".!?。！？"
         return (not sentence or distance > middle / 2, distance)
 
-    breaks = re.finditer(r"(?<=\S)\s+(?=\S)|(?<=[。！？])(?=\S)", text)
+    breaks = re.finditer(r"(?<=[.!?。！？])\s+(?=\S)|(?<=[。！？])(?=\S)", text)
     boundary = min(breaks, key=rank, default=None)
     if boundary is None:
         return None
@@ -784,7 +638,8 @@ def translate_text(
 ) -> str:
     if not text.strip():
         return text
-    system = (
+    system = prompt_guidance(context) + (
+        "Preserve facts, negation, modality, conditions, ambiguities, names and markup. "
         f"Translate the text field from {context['source_language']} to "
         f"{context['target_language']}. Use the context only as reference. "
         "Return only the translated text, without commentary or a JSON wrapper. "
@@ -800,8 +655,21 @@ def translate_text(
                 chat(model, system, prompt, thinking=thinking, activity=activity), part
             )
         except CompletionLimitError:
+            if reference.get("memory"):
+                return translate(
+                    part, {**reference, "memory": reference["memory"][:-1]}
+                )
             if reference.get("previous") or reference.get("next"):
-                return translate(part, {**reference, "previous": "", "next": ""})
+                return translate(
+                    part,
+                    {
+                        **reference,
+                        "previous": "",
+                        "next": "",
+                        "approved": {},
+                        "table": {},
+                    },
+                )
             split = split_passage(part, rich_text)
             if split is None:
                 raise
@@ -812,7 +680,7 @@ def translate_text(
             + translate(right, reference).lstrip()
         )
 
-    return translate(text, context)
+    return translate(text, budget(context, [text], thinking))
 
 
 def review_parts(source: str, target: str) -> list[tuple[str, str, str]]:
@@ -863,88 +731,54 @@ def review_parts(source: str, target: str) -> list[tuple[str, str, str]]:
     return []
 
 
-def review_suggestion(content: str, target: str, compact: bool) -> dict | None:
-    result = json.loads(content)
-    if not isinstance(result, dict) or not isinstance(result.get("issue"), bool):
-        raise ValueError("A revisão não indicou se há uma correção.")
-    if not result["issue"]:
-        return None
-    proposed = result.get("proposed")
-    if compact and ("edits" in result or proposed is None):
-        edits = result.get("edits")
-        if not isinstance(edits, list) or not edits:
-            raise ValueError("A revisão não identificou as alterações propostas.")
-        # Resolve all offsets in the unmodified text. A replacement must never
-        # become an anchor for another edit or change a second occurrence by mistake.
-        spans = []
-        for edit in edits:
-            before = edit.get("before") if isinstance(edit, dict) else None
-            after = edit.get("after") if isinstance(edit, dict) else None
-            if not isinstance(before, str) or not before or not isinstance(after, str):
-                raise ValueError("Uma das alterações propostas é inválida.")
-            start = target.find(before)
-            if start < 0 or target.find(before, start + 1) >= 0:
-                raise ValueError(
-                    "Não foi possível localizar uma correção de forma inequívoca na tradução."
-                )
-            spans.append((start, start + len(before), after))
-        pieces = []
-        end = 0
-        for start, stop, after in sorted(spans):
-            if start < end:
-                raise ValueError("A revisão propôs alterações sobrepostas.")
-            pieces.extend([target[end:start], after])
-            end = stop
-        proposed = "".join(pieces) + target[end:]
-    if not isinstance(proposed, str) or not proposed.strip():
-        raise ValueError("A revisão indicou uma correção sem texto proposto.")
-    suggestion = {"proposed": proposed}
-    for key in ("category", "severity", "explanation"):
-        value = result.get(key)
-        suggestion[key] = value if isinstance(value, str) else ""
-    return suggestion
-
-
 def review_text(model, context, source, target, *, thinking, activity, cancelled):
-    instructions = (
-        "Review a translation against its source for meaning, omissions, terminology and fluency. "
-        "Preserve paragraph boundaries, placeholders and inline tags. Return only JSON. "
-        'If correct, return {"issue":false}. Otherwise set issue=true, with category, severity and a short explanation. '
-    )
+    instructions = prompt_guidance(context) + review_contract.INSTRUCTIONS
+    repaired = False
 
     def ask(original, translation, reference, phase=""):
-        if cancelled():
-            raise InterruptedError("Tarefa cancelada.")
-        compact = phase == "review_compact"
-        format_instruction = (
-            'Return edits, an array of {"before":"exact unique substring of translation","after":"replacement"}. '
-            "Use non-overlapping edits against the supplied translation. Include enough adjacent text to identify each occurrence."
-            if compact
-            else "Return the entire corrected translation in proposed."
-        )
+        nonlocal repaired
 
         def progress(stage, preview):
             activity(phase or stage, "")
 
-        content = chat(
-            model,
-            instructions + format_instruction,
-            json.dumps(
-                {"context": reference, "source": original, "translation": translation},
-                ensure_ascii=False,
-            ),
-            json_output=True,
-            thinking=thinking,
-            activity=progress,
+        prompt = json.dumps(
+            {"context": reference, "source": original, "translation": translation},
+            ensure_ascii=False,
         )
-        return review_suggestion(content, translation, compact)
+        suffix = ""
+        while True:
+            if cancelled():
+                raise InterruptedError("Tarefa cancelada.")
+            content = chat(
+                model,
+                instructions + suffix,
+                prompt,
+                json_output=True,
+                thinking=thinking,
+                activity=progress,
+            )
+            try:
+                return review_contract.parse(content, original, translation)
+            except ValueError as error:
+                if repaired:
+                    raise ValueError(
+                        "A revisão devolveu uma resposta inválida após uma tentativa de correção."
+                    ) from error
+                repaired = True
+                suffix = " The last answer was invalid. Check the schema, distinct exact spans, categories and severity."
 
-    try:
-        return ask(source, target, context)
-    except CompletionLimitError:
-        pass
+    context = budget(context, [source, target], thinking)
+    while True:
+        try:
+            return ask(source, target, context)
+        except CompletionLimitError:
+            if not context.get("memory"):
+                break
+            context["memory"] = context["memory"][:-1]
     reference = {
-        key: value for key, value in context.items() if key not in ("previous", "next")
+        key: value
+        for key, value in context.items()
+        if key not in ("previous", "next", "approved", "table")
     }
     try:
         return ask(source, target, reference, "review_compact")
@@ -952,38 +786,31 @@ def review_text(model, context, source, target, *, thinking, activity, cancelled
         limit = error
 
     parts = review_parts(source, target)
-    corrected = []
     suggestions = []
     try:
-        for i, (original, translation, separator) in enumerate(parts, 1):
+        for i, (original, translation, _) in enumerate(parts, 1):
             partial_reference = {
                 **reference,
                 "terms": [
-                    term
-                    for term in reference.get("terms", [])
-                    if term["source"].casefold() in original.casefold()
+                    t
+                    for t in reference.get("terms", [])
+                    if contains_term(original, t["source"])
                 ],
             }
-            suggestion = ask(
+            found, question = ask(
                 original,
                 translation,
                 partial_reference,
                 f"review_part_{i}_{len(parts)}",
             )
-            if suggestion:
-                suggestions.append(suggestion)
-            corrected.append(
-                (suggestion["proposed"] if suggestion else translation) + separator
-            )
+            if question:
+                return [], question
+            suggestions.extend(found)
         if parts:
-            if not suggestions:
-                return None
-            merged = {"proposed": "".join(corrected)}
-            for key in ("category", "severity", "explanation"):
-                merged[key] = " · ".join(
-                    dict.fromkeys(s[key] for s in suggestions if s.get(key))
-                )
-            return merged
+            # A unique anchor inside one part may be ambiguous in the whole paragraph.
+            if suggestions:
+                return review_contract.validate(suggestions, source, target), ""
+            return [], ""
     except CompletionLimitError as error:
         limit = error
     if isinstance(limit, ContextLimitError):
@@ -996,20 +823,77 @@ def review_text(model, context, source, target, *, thinking, activity, cancelled
     raise ValueError(guidance) from limit
 
 
+def update_counts(counts, block, step):
+    if not editable_block(block):
+        return
+    target = block.get("target", "")
+    if block.get("meta", {}).get("kind") == "docx":
+        target = re.sub(r"</?[bi]>", "", target)
+    status = block.get("status")
+    counts["total"] += step
+    if target.strip():
+        counts["translated"] += step
+        if status == "approved":
+            counts["approved"] += step
+    if (
+        status not in ("approved", "rejected")
+        and (block.get("suggestion") or {}).get("proposed", "").strip()
+    ):
+        counts["suggestions"] += step
+
+
+def progress_counts(blocks):
+    counts = dict(total=0, translated=0, approved=0, suggestions=0)
+    for block in blocks:
+        update_counts(counts, block, 1)
+    return counts
+
+
+def store_counts(db, document_id, counts):
+    db.execute(
+        "INSERT OR REPLACE INTO document_counts VALUES(?,?)",
+        (document_id, json.dumps(counts)),
+    )
+
+
+class SavedDocument:
+    """The job snapshot stays immutable. Re-read live state after other writers."""
+
+    def __init__(self, document):
+        self.id = document["id"]
+        self.reload(document)
+
+    def reload(self, document):
+        self.revision = document["revision"]
+        self.blocks = json.loads(document["blocks"])
+        self.index = {b["id"]: b for b in self.blocks}
+        self.counts = progress_counts(self.blocks)
+
+    def refresh(self, db):
+        row = db.execute(
+            "SELECT revision,CASE WHEN revision<>? THEN blocks END AS blocks FROM live_documents WHERE id=?",
+            (self.revision, self.id),
+        ).fetchone()
+        if not row:
+            raise ValueError("O documento já não está disponível.")
+        if row["revision"] != self.revision:
+            self.reload(row)
+
+
 def save_block(
     db: sqlite3.Connection,
     document_id: str,
     original: dict,
     patch: dict,
     job: sqlite3.Row,
-) -> None:
-    raw = db.execute(
-        "SELECT blocks FROM documents WHERE id=?", (document_id,)
-    ).fetchone()["blocks"]
-    blocks = json.loads(raw)
-    current = next((item for item in blocks if item["id"] == original["id"]), None)
+    saved: SavedDocument,
+) -> tuple[str, int]:
+    saved.refresh(db)
+    blocks = saved.blocks
+    current = saved.index.get(original["id"])
     if (
         current is None
+        or current["source"] != original["source"]
         or current.get("version", 0) != original.get("version", 0)
         or current.get("target", "") != original.get("target", "")
         or current.get("status") != original.get("status")
@@ -1023,14 +907,39 @@ def save_block(
             raise RuntimeError(
                 "O segmento foi editado durante a tradução e continua vazio. Repete a tarefa."
             )
-        return
+        return "stale", original.get("version", 0)
     if "qa" in patch:
+        scope_issues(
+            document_id,
+            current,
+            patch["qa"],
+            patch.get("target", current.get("target", "")),
+        )
+        if patch.get("suggestion"):
+            proposal = patch["suggestion"]
+            scope_issues(
+                document_id, current, proposal.get("qa", []), proposal["proposed"]
+            )
         patch["qa"] = keep_decisions(current, patch["qa"])
     if "target" in patch and patch["target"] != current.get("target", ""):
+        for key in ("review_job", "review_question"):
+            if current.get(key):
+                patch[key] = None
         patch["version"] = current.get("version", 0) + 1
-    fields = ("target", "status", "suggestion", "qa", "memory")
+    fields = (
+        "target",
+        "status",
+        "suggestion",
+        "qa",
+        "memory",
+        "reviewed_version",
+        "review_job",
+        "review_question",
+    )
     before = {key: current.get(key) for key in fields}
+    update_counts(saved.counts, current, -1)
     current.update(patch)
+    update_counts(saved.counts, current, 1)
     after = {key: current.get(key) for key in fields}
     if before != after:
         change = db.execute(
@@ -1060,6 +969,25 @@ def save_block(
         (json.dumps(blocks, ensure_ascii=False, separators=(",", ":")), document_id),
     )
 
+    saved.revision = db.execute(
+        "SELECT revision FROM documents WHERE id=?", (document_id,)
+    ).fetchone()[0]
+    store_counts(db, document_id, saved.counts)
+    if job["kind"] == "translate":
+        outcome = "translated"
+    elif patch.get("review_question"):
+        outcome = "context"
+    else:
+        outcome = "issues" if patch.get("suggestion") else "clear"
+    return outcome, current.get("version", 0)
+
+
+class SegmentError(ValueError):
+    def __init__(self, block, number, total, error):
+        self.block = block["id"]
+        self.version = block.get("version", 0)
+        super().__init__(f"Segmento {number}/{total}: {error}")
+
 
 def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     document = db.execute(
@@ -1073,11 +1001,18 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     if document["status"] != "ready":
         raise ValueError("Document is not ready")
     options = json.loads(item["options"] or "{}")
+    if options.get("parent_job"):
+        pipeline.verify(
+            db,
+            options["parent_job"],
+            json.loads(document["blocks"]),
+            options["selection"],
+        )
     if "blocks" not in options:
         options.update(
             undo_version=1,
             project=dict(project),
-            terms=relevant_terms(db, item["project_id"]),
+            terms=relevant_terms(db, document["id"]),
             blocks=json.loads(document["blocks"]),
             model=item["model"],
         )
@@ -1091,16 +1026,8 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     segments = [(i, block) for i, block in enumerate(blocks) if editable_block(block)]
     scoped = list(enumerate(segments, start=1))
 
-    def neighbour(position, step):
-        other = position + step
-        if not 0 <= other < len(segments):
-            return ""
-        left, right = sorted((position, other))
-        meta = segments[right][1].get("meta", {})
-        if meta.get("heading") or meta.get("prefix", "").lstrip().startswith("#"):
-            return ""
-        text = segments[other][1]["source"].strip()
-        return text[-1000:] if step < 0 else text[:1000]
+    saved = SavedDocument(document)
+    references = References(segments)
 
     section = options.get("section")
     if section is not None:
@@ -1112,6 +1039,22 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         if first > last:
             raise ValueError("Os limites da secção são inválidos.")
         scoped = scoped[first : last + 1]
+
+    if options.get("selection"):
+        selected = set(options["selection"])
+        scoped = [row for row in scoped if row[1][1]["id"] in selected]
+        if [b["id"] for _, (_, b) in scoped] != options["selection"]:
+            raise ValueError("A seleção foi alterada. Volta a escolher os segmentos.")
+    else:
+        options["selection"] = [b["id"] for _, (_, b) in scoped]
+    diagnostics = dict(
+        prompt_version=2,
+        temperature=0.2,
+        parameters_confirmed=False,
+        model=item["model"],
+        thinking=thinking,
+        worker_schema=2,
+    )
 
     def filled(block):
         text = block.get("target", "")
@@ -1134,6 +1077,32 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     ]
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if item["progress"]:
+            for previous in db.execute(
+                "SELECT block_id,version FROM job_results WHERE job_id=? AND outcome NOT IN ('failed','stale')",
+                (item["id"],),
+            ).fetchall():
+                live = saved.index.get(previous["block_id"])
+                if not live or live.get("version", 0) != previous["version"]:
+                    pipeline.record(
+                        db,
+                        item["id"],
+                        previous["block_id"],
+                        "stale",
+                        previous["version"],
+                    )
+        for _, (_, b) in scoped:
+            if filled(b) and (
+                b.get("status") == "approved"
+                or (translating and (missing_only or b.get("status") == "edited"))
+            ):
+                pipeline.record(
+                    db,
+                    item["id"],
+                    b["id"],
+                    "approved" if b.get("status") == "approved" else "preserved",
+                    b.get("version", 0),
+                )
         db.execute(
             "UPDATE jobs SET options=?,total=? WHERE id=?",
             (json.dumps(options, ensure_ascii=False), len(work), item["id"]),
@@ -1146,6 +1115,11 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 thinking,
                 int(time.time()),
             ),
+        )
+
+        db.execute(
+            "UPDATE job_activity SET diagnostics=? WHERE job_id=?",
+            (json.dumps(diagnostics), item["id"]),
         )
 
     def cancelled():
@@ -1161,6 +1135,7 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
     for completed, (number, index, block) in enumerate(work[cursor:], start=cursor + 1):
         if cancelled():
             return
+        saved.refresh(db)
         began = time.monotonic()
         segment_started = int(time.time())
         last_write = 0.0
@@ -1183,17 +1158,44 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
         source = block["source"]
         target = block.get("target", "")
         status = block.get("status")
+        terms = relevant_terms(db, document["id"])
+        related = [term for term in terms if contains_term(source, term["source"])]
+        matches = memory_matches(
+            db,
+            item["project_id"],
+            source,
+            project["source_lang"],
+            project["target_lang"],
+        )
+        for match in matches:
+            match["conflict"] = any(
+                q["type"] == "glossary" and q["severity"] == "major"
+                for q in qa(match["source"], match["target"], related)
+            )
+        resources = [(t["id"], t["version"]) for t in related] + [
+            (m["id"], m["conflict"]) for m in matches
+        ]
+        diagnostics["resources"] = hashlib.sha256(
+            json.dumps(resources).encode()
+        ).hexdigest()
         context = {
             "type": project["kind"],
             "project_context": project["context"],
             "tone": project["tone"],
             "audience": project["audience"],
+            "address": project.get("address", ""),
+            "spelling": project.get("spelling", ""),
             "source_language": project["source_lang"],
             "target_language": project["target_lang"],
-            "previous": neighbour(number - 1, -1),
-            "next": neighbour(number - 1, 1),
+            **references.around(saved.blocks, number - 1),
             "terms": [
-                dict(term) for term in terms if contains_term(source, term["source"])
+                {key: term[key] for key in ("source", "target", "alternatives", "mode")}
+                for term in related
+            ],
+            "memory": [
+                {key: m[key] for key in ("source", "target", "name")}
+                for m in matches
+                if not m["conflict"]
             ],
         }
         if translating:
@@ -1212,42 +1214,24 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                     activity=activity,
                 )
             except (ValueError, OSError, RuntimeError) as error:
-                raise ValueError(
-                    f"Segmento {number}/{len(segments)}: {error}"
-                ) from error
+                raise SegmentError(block, number, len(segments), error) from error
             if prefix:
                 output = prefix + output.lstrip()
             if block.get("meta", {}).get("newline") and not output.endswith("\n"):
                 output += "\n"
             issues = qa(source, output, terms, docx=document["format"] == "docx")
-            if (
-                "<b>" in rich
-                and "<b>" not in output
-                or "<i>" in rich
-                and "<i>" not in output
-            ):
-                issues.append(
-                    {
-                        "type": "formatting",
-                        "message": "A ênfase do original pode não ter sido preservada.",
-                    }
-                )
+            if document["format"] == "docx" and emphasis_changed(rich, output):
+                issues.append(formatting_warning())
             patch = {
                 "target": output,
                 "status": "draft",
                 "suggestion": None,
                 "qa": issues,
-                "memory": memory_matches(
-                    db,
-                    item["project_id"],
-                    source,
-                    project["source_lang"],
-                    project["target_lang"],
-                ),
+                "memory": matches,
             }
         else:
             try:
-                suggestion = review_text(
+                findings, question = review_text(
                     item["model"],
                     context,
                     source,
@@ -1257,39 +1241,51 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                     cancelled=cancelled,
                 )
             except (ValueError, OSError, RuntimeError) as error:
-                raise ValueError(
-                    f"Segmento {number}/{len(segments)}: {error}"
-                ) from error
-            if suggestion is not None:
-                suggestion["base_target"] = target
-                suggestion["base_version"] = block.get("version", 0)
-                suggestion["qa"] = qa(
-                    source,
-                    suggestion["proposed"],
-                    terms,
-                    docx=document["format"] == "docx",
-                )
+                raise SegmentError(block, number, len(segments), error) from error
+            suggestion = review_contract.pending(block, findings, item["id"])
+
+            def checked(text):
+                checks = qa(source, text, terms, docx=document["format"] == "docx")
+                if document["format"] == "docx" and emphasis_changed(
+                    block["meta"]["rich_source"], text
+                ):
+                    checks.append(formatting_warning())
+                return checks
+
+            if suggestion:
+                for proposal in suggestion.get("issues", []):
+                    proposal["qa"] = checked(proposal["proposed"])
+                    scope_issues(
+                        document["id"], block, proposal["qa"], proposal["proposed"]
+                    )
+                suggestion["qa"] = checked(suggestion["proposed"])
             patch = {
                 "suggestion": suggestion,
-                "reviewed_version": block.get("version", 0),
+                "memory": matches,
+                "review_question": question or None,
+                "review_job": item["id"],
+                "reviewed_version": None if question else block.get("version", 0),
                 "status": "edited"
                 if status == "edited"
-                else ("suggested" if suggestion else "reviewed"),
-                "qa": qa(source, target, terms, docx=document["format"] == "docx"),
+                else (
+                    "suggested" if suggestion else "draft" if question else "reviewed"
+                ),
+                "qa": checked(target),
             }
-        if not translating and document["format"] == "docx":
-            original = block["meta"]["rich_source"]
-            if emphasis_changed(original, target):
-                patch["qa"].append(formatting_warning())
-            if suggestion and emphasis_changed(original, suggestion["proposed"]):
-                suggestion["qa"].append(formatting_warning())
         # Re-read the block after inference while holding the write transaction.
         # Its text, history and progress must become visible together.
         with db:
             db.execute("BEGIN IMMEDIATE")
             if cancelled():
                 return
-            save_block(db, item["document_id"], block, patch, item)
+            outcome, version = save_block(
+                db, item["document_id"], block, patch, item, saved
+            )
+            pipeline.record(db, item["id"], block["id"], outcome, version)
+            db.execute(
+                "UPDATE job_activity SET diagnostics=? WHERE job_id=?",
+                (json.dumps(diagnostics), item["id"]),
+            )
             db.execute(
                 "UPDATE jobs SET progress=?,updated=? WHERE id=?",
                 (completed, int(time.time()), item["id"]),
@@ -1298,6 +1294,12 @@ def process_ai(db: sqlite3.Connection, item: sqlite3.Row) -> None:
                 "UPDATE job_activity SET segment=0,segment_started=0,phase='',preview='',completed_seconds=completed_seconds+? WHERE job_id=?",
                 (time.monotonic() - began, item["id"]),
             )
+            if options.get("sample") and completed == 5 and len(work) > 5:
+                db.execute(
+                    "UPDATE jobs SET status='paused' WHERE id=? AND status='running'",
+                    (item["id"],),
+                )
+                return
 
 
 class RichText(HTMLParser):
@@ -1485,6 +1487,58 @@ def export_docx(source: Path, blocks: list[dict], destination: Path) -> None:
             output.writestr(entry, content)
 
 
+def scope_issues(doc_id, block, issues, target):
+    # Pre-v2 decisions used the unscoped rule. Only upgrade unique matches.
+    legacy = {}
+    for q in block.get("qa") or []:
+        key = q.get("id", "")
+        if (
+            key.startswith(("glossary:1:", "number:1:"))
+            and q.get("dismissed")
+            and q.get("actor")
+            and q.get("reason")
+        ):
+            legacy[key] = None if key in legacy else q
+    counts = {}
+    for q in issues:
+        key = q.get("id", "").split("\0")[0]
+        counts[key] = counts.get(key, 0) + 1
+    for issue in issues:
+        raw = issue.get("id")
+        if not raw:
+            raw = (
+                issue["type"]
+                + ":1:"
+                + hashlib.sha256((block["source"] + "\0" + target).encode()).hexdigest()
+            )
+        issue["id"] = hashlib.sha256(
+            (doc_id + "\0" + block["id"] + "\0" + raw).encode()
+        ).hexdigest()
+        if legacy:
+            key, suffix = raw.split("\0", 1) if "\0" in raw else (raw, "")
+            saved = None
+            if (
+                issue["type"] == "glossary"
+                and suffix.endswith(":1")
+                and counts[key] == 1
+            ):
+                saved = legacy.get(key)
+            if issue["type"] == "number" and issue["occurrence"] == 1:
+                left, right = number_tokens(block["source"]), number_tokens(target)
+                if len(left) == len(right) == 1:
+                    saved = legacy.get("number:1:" + left[0][1] + "|" + right[0][1])
+            if saved:
+                for field in (
+                    "dismissed",
+                    "reason",
+                    "actor",
+                    "decided_at",
+                    "decision_version",
+                ):
+                    issue[field] = saved.get(field)
+    return issues
+
+
 def keep_decisions(block, issues):
     accepted = {
         q["id"]: q
@@ -1500,7 +1554,13 @@ def keep_decisions(block, issues):
             issue.update(
                 {
                     key: saved.get(key)
-                    for key in ("dismissed", "reason", "actor", "decided_at")
+                    for key in (
+                        "dismissed",
+                        "reason",
+                        "actor",
+                        "decided_at",
+                        "decision_version",
+                    )
                 }
             )
     return issues
@@ -1519,7 +1579,7 @@ def delivery_state(db, item, revision, final):
     if final and document["pair_reason"]:
         raise ValueError("Confirma as línguas do documento.")
     blocks = json.loads(document["blocks"])
-    terms = relevant_terms(db, document["project_id"])
+    terms = relevant_terms(db, document["id"])
     summary = dict(
         delivery="final" if final else "draft",
         revision=revision,
@@ -1552,6 +1612,7 @@ def delivery_state(db, item, revision, final):
             block.get("meta", {}).get("rich_source", ""), block.get("target", "")
         ):
             summary["pending"] += 1
+        scope_issues(document["id"], block, issues, block["target"])
         for issue in keep_decisions(block, issues):
             if issue["type"] in ("empty", "structure", "anchor"):
                 raise ValueError(issue["message"])
@@ -1689,7 +1750,7 @@ def claim(db: sqlite3.Connection):
 
 
 def require_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+    if db.execute("PRAGMA user_version").fetchone()[0] != 2:
         raise RuntimeError(
             "Esquema incompatível. Inicia primeiro a API da mesma versão."
         )
@@ -1709,10 +1770,7 @@ def run_once(db: sqlite3.Connection) -> bool:
             export_document(db, item)
         else:
             raise ValueError("Unknown job kind")
-        db.execute(
-            "UPDATE jobs SET status='done',updated=? WHERE id=? AND status='running'",
-            (int(time.time()), item["id"]),
-        )
+        pipeline.complete(db, item)
     except Exception as error:
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -1720,6 +1778,18 @@ def run_once(db: sqlite3.Connection) -> bool:
                 "UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'",
                 (str(error)[:1000], int(time.time()), item["id"]),
             )
+            if failed.rowcount:
+                db.execute(
+                    "UPDATE job_activity SET diagnostics=json_set(diagnostics,'$.error_class',?) WHERE job_id=?",
+                    (type(error.__cause__ or error).__name__, item["id"]),
+                )
+            if failed.rowcount and isinstance(error, SegmentError):
+                pipeline.record(db, item["id"], error.block, "failed", error.version)
+            if failed.rowcount and isinstance(error, pipeline.StaleSelection):
+                db.execute(
+                    "UPDATE job_results SET outcome='stale' WHERE job_id=? AND block_id=?",
+                    (error.job, error.block),
+                )
             if failed.rowcount and item["kind"] == "import":
                 db.execute(
                     "UPDATE jobs SET status='cancelled' WHERE document_id=? AND status='waiting_import'",

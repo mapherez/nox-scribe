@@ -28,54 +28,121 @@ var urlPattern = qualityPattern("url")
 var placeholderPattern = qualityPattern("placeholder")
 var paragraphBreakPattern = regexp.MustCompile(`\n\s*\n`)
 
-func numberTokens(text string) []string {
-	text = placeholderPattern.ReplaceAllString(urlPattern.ReplaceAllString(text, " "), " ")
-	var tokens []string
+var emailPattern = qualityPattern("email")
+var amountLabel = regexp.MustCompile(`(?:^|[^\pL\pN_])([A-Z])\s*$`)
+var grouping = regexp.MustCompile(`^[+\-]?[0-9]{1,3}[.,][0-9]{3}$`)
+var cleanNumber = strings.NewReplacer("−", "-", " ", "", " ", "", " ", "")
+
+type comparisonToken struct {
+	raw, value string
+	ambiguous  bool
+}
+
+func numberTokens(text string) []comparisonToken {
+	text = placeholderPattern.ReplaceAllString(identifierPattern.ReplaceAllString(emailPattern.ReplaceAllString(urlPattern.ReplaceAllString(text, " "), " "), " "), " ")
+	var tokens []comparisonToken
 	isWord := func(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r) }
-	for _, m := range numberPattern.FindAllStringSubmatchIndex(text, -1) {
+	matches := numberPattern.FindAllStringSubmatchIndex(text, -1)
+	for _, m := range matches {
 		before, _ := utf8.DecodeLastRuneInString(text[:m[4]])
 		after, _ := utf8.DecodeRuneInString(text[m[1]:])
 		if isWord(before) || (isWord(after) && m[6] <= m[5]) {
 			continue
 		}
-		value := strings.NewReplacer("−", "-", ",", ".").Replace(text[m[4]:m[5]])
-		unit := ""
+		end := m[5]
+		raw := text[m[4]:end]
+		amount := cleanNumber.Replace(raw)
+		ambiguous := grouping.MatchString(amount)
+		if strings.Contains(amount, ",") && strings.Contains(amount, ".") {
+			sep := ","
+			if strings.LastIndex(amount, ",") > strings.LastIndex(amount, ".") {
+				sep = "."
+			}
+			amount = strings.ReplaceAll(amount, sep, "")
+		}
+		value := strings.ReplaceAll(amount, ",", ".")
 		if m[2] >= 0 {
-			unit = text[m[2]:m[3]]
+			value += text[m[2]:m[3]]
 		}
 		if m[6] >= 0 && !isWord(after) {
-			unit += text[m[6]:m[7]]
+			value += text[m[6]:m[7]]
+			end = m[7]
 		}
-		tokens = append(tokens, value+unit)
+		start := m[0]
+		if label := amountLabel.FindStringSubmatchIndex(text[max(0, start-16):start]); label != nil && len(matches) > 1 {
+			start = max(0, start-16) + label[2]
+			value = text[start:start+1] + "=" + value
+		}
+		tokens = append(tokens, comparisonToken{text[start:end], value, ambiguous})
 	}
 	return tokens
 }
 
-func difference(code string, left, right []string) map[string]any {
-	sep := " "
-	if code == "number" {
-		sep = ";"
+func tokenDiff(code string, left, right []comparisonToken) []map[string]any {
+	var out []map[string]any
+	for i := 0; i < max(len(left), len(right)); i++ {
+		var a, b comparisonToken
+		if i < len(left) {
+			a = left[i]
+		}
+		if i < len(right) {
+			b = right[i]
+		}
+		kind := code
+		if a.value == b.value {
+			if !a.ambiguous || a.raw == b.raw {
+				continue
+			}
+			kind = "ambiguous"
+		}
+		severity := "major"
+		if kind == "placeholder" {
+			severity = "critical"
+		}
+		label := map[string]string{"number": "Número", "ambiguous": "Separador numérico ambíguo", "url": "Ligação", "email": "Endereço", "placeholder": "Variável", "identifier": "Identificador"}[kind]
+		values := a.value + "\x00" + b.value
+		if kind == "ambiguous" {
+			values = a.raw + "\x00" + b.raw
+		}
+		id := fmt.Sprintf("%s:2:%d:%s", kind, i+1, tokenHash(values))
+		out = append(out, map[string]any{"type": kind, "severity": severity, "id": id, "occurrence": float64(i + 1), "original": a.raw, "translation": b.raw, "message": fmt.Sprintf("%s · original [%s], tradução [%s].", label, a.raw, b.raw)})
 	}
-	severity := "major"
-	if code == "placeholder" {
-		severity = "critical"
-	}
-	label := map[string]string{"number": "number", "url": "Ligação", "placeholder": "Variável", "identifier": "Identificador"}[code]
-	return map[string]any{"type": code, "severity": severity, "id": code + ":1:" + strings.Join(left, sep) + "|" + strings.Join(right, sep), "message": fmt.Sprintf("%s: original %v; tradução %v.", label, left, right)}
+	return out
 }
 
-type termRule struct{ src, dst, raw, mode string }
+func inventoryTokens(pattern *regexp.Regexp, text string) []comparisonToken {
+	matches := pattern.FindAllString(text, -1)
+	slices.Sort(matches)
+	tokens := make([]comparisonToken, 0, len(matches))
+	for _, value := range matches {
+		tokens = append(tokens, comparisonToken{raw: value, value: value})
+	}
+	return tokens
+}
+
+type termRule struct {
+	src, dst, raw, mode, id string
+	version                 int
+}
 
 func (s *server) rules(projectID string) ([]termRule, error) {
+	return s.loadRules("SELECT source,target,alternatives,mode,id,version FROM project_rules WHERE project_id=? AND NOT ambiguous ORDER BY id", projectID)
+}
+
+func (s *server) documentRules(id string) ([]termRule, error) {
+	return s.loadRules("SELECT source,target,alternatives,mode,id,version FROM document_rules WHERE document_id=? AND NOT ambiguous ORDER BY id", id)
+}
+
+func (s *server) loadRules(query, id string) ([]termRule, error) {
 	var terms []termRule
-	rows, err := s.db.Query("SELECT source,target,alternatives,mode FROM live_glossary_terms WHERE glossary_id IN (SELECT glossary_id FROM project_glossaries WHERE project_id=?) ORDER BY id", projectID)
+	rows, err := s.db.Query(query, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var t termRule
-		if err = rows.Scan(&t.src, &t.dst, &t.raw, &t.mode); err != nil {
+		if err = rows.Scan(&t.src, &t.dst, &t.raw, &t.mode, &t.id, &t.version); err != nil {
 			return nil, err
 		}
 		terms = append(terms, t)
@@ -116,20 +183,12 @@ func checkText(source, target, format string, terms []termRule) []map[string]any
 	if !paragraphBreakPattern.MatchString(source) && paragraphBreakPattern.MatchString(target) {
 		out = append(out, map[string]any{"type": "structure", "message": "A tradução introduziu uma divisão de parágrafo."})
 	}
-	left, right := numberTokens(source), numberTokens(target)
-	if !slices.Equal(left, right) {
-		out = append(out, difference("number", left, right))
-	}
+	out = append(out, tokenDiff("number", numberTokens(source), numberTokens(target))...)
 	for _, entry := range []struct {
 		name    string
 		pattern *regexp.Regexp
-	}{{"url", urlPattern}, {"placeholder", placeholderPattern}, {"identifier", identifierPattern}} {
-		left, right := entry.pattern.FindAllString(source, -1), entry.pattern.FindAllString(target, -1)
-		slices.Sort(left)
-		slices.Sort(right)
-		if !slices.Equal(left, right) {
-			out = append(out, difference(entry.name, left, right))
-		}
+	}{{"url", urlPattern}, {"email", emailPattern}, {"placeholder", placeholderPattern}, {"identifier", identifierPattern}} {
+		out = append(out, tokenDiff(entry.name, inventoryTokens(entry.pattern, source), inventoryTokens(entry.pattern, target))...)
 	}
 	for _, rule := range terms {
 		src, dst, raw := rule.src, rule.dst, rule.raw
@@ -156,7 +215,11 @@ func checkText(source, target, format string, terms []termRule) []map[string]any
 			if rule.mode == "forbidden" {
 				message = "Evita o termo proibido «" + dst + "»."
 			}
-			out = append(out, map[string]any{"type": "glossary", "severity": severity, "id": "glossary:1:" + rule.mode + "|" + src + "|" + strings.Join(allowed, ","), "message": message})
+			key := "glossary:1:" + rule.mode + "|" + src + "|" + strings.Join(allowed, ",")
+			if rule.id != "" {
+				key = fmt.Sprintf("%s\x00%s:%d", key, rule.id, rule.version)
+			}
+			out = append(out, map[string]any{"type": "glossary", "severity": severity, "id": key, "message": message})
 		}
 	}
 	return out

@@ -6,16 +6,21 @@ import {
   proposal,
   wordDiff,
   type Block,
+  type Finding,
   type Project,
   type Term,
 } from "./workspace";
 const reviewLabels: Record<string, string> = {
   meaning: "Sentido",
+  accuracy: "Sentido",
+  locale: "Convenções locais",
+  formatting: "Formatação",
+  preference: "Preferência",
   terminology: "Terminologia",
   fluency: "Fluidez",
   style: "Estilo",
-  minor: "Menor",
-  major: "Maior",
+  minor: "Ligeira",
+  major: "Grave",
   critical: "Crítica",
 };
 export function Diff({ before, after }: { before: string; after: string }) {
@@ -34,6 +39,123 @@ export function Diff({ before, after }: { before: string; after: string }) {
     </span>
   );
 }
+function ReviewItem({
+  issue,
+  b,
+  value,
+  reader,
+  locked,
+  decide,
+}: {
+  issue: Finding;
+  b: Block;
+  value: string;
+  reader: boolean;
+  locked: boolean;
+  decide: (b: Block, action: string, extra?: Record<string, unknown>) => Promise<void>;
+}) {
+  const [reason, setReason] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [replacement, setReplacement] = useState(issue.after);
+  const stale = issue.base_version !== (b.version ?? 0) || value !== b.target;
+  const serious = ["major", "critical"].includes(issue.severity);
+  const protectedChange = issue.qa?.some((q) =>
+    ["empty", "structure", "placeholder", "anchor"].includes(q.type),
+  );
+  const extra = {
+    issue_id: issue.id,
+    proposal: issue.proposed,
+    reason: reason.trim(),
+    base_version: b.version ?? 0,
+  };
+  const contents = (
+    <>
+      {issue.source_span && (
+        <p>
+          Original · <q>{issue.source_span}</q>
+        </p>
+      )}
+      <p>{issue.explanation}</p>
+      <p>
+        <Diff before={issue.before} after={editing ? replacement : issue.after} />
+      </p>
+      {issue.qa?.map((q, i) => (
+        <p key={i}>Na proposta · {q.message}</p>
+      ))}
+      {stale && (
+        <p role="status">
+          A versão mudou. Volta a rever o segmento antes de aplicar esta proposta.
+        </p>
+      )}
+      {!reader && (
+        <>
+          {editing && (
+            <label>
+              Substituir o trecho por
+              <textarea value={replacement} onChange={(e) => setReplacement(e.target.value)} />
+            </label>
+          )}
+          {serious && (
+            <label>
+              Motivo da rejeição
+              <input value={reason} onChange={(e) => setReason(e.target.value)} />
+            </label>
+          )}
+          <div className="actions">
+            <button
+              className="button primary"
+              disabled={
+                locked ||
+                stale ||
+                (!editing && protectedChange) ||
+                (editing && replacement === issue.before)
+              }
+              onClick={() =>
+                void decide(b, "apply_suggestion", {
+                  ...extra,
+                  replacement: editing ? replacement : undefined,
+                  reason: "",
+                })
+              }
+            >
+              {editing ? "Aplicar edição" : "Aplicar alteração"}
+            </button>
+            <button
+              className="text-action"
+              disabled={locked || stale}
+              onClick={() => setEditing(!editing)}
+            >
+              {editing ? "Cancelar edição" : "Editar proposta"}
+            </button>
+            <button
+              className="text-action"
+              disabled={locked || (serious && !reason.trim())}
+              onClick={() => void decide(b, "reject_suggestion", extra)}
+            >
+              Rejeitar proposta
+            </button>
+          </div>
+        </>
+      )}
+    </>
+  );
+  const title = [issue.severity, issue.category]
+    .filter(Boolean)
+    .map((k) => reviewLabels[k] || k)
+    .join(" · ");
+  return issue.severity === "preference" ? (
+    <details className="proposal">
+      <summary>{title}</summary>
+      {contents}
+    </details>
+  ) : (
+    <article className="proposal">
+      <strong>{title || "Proposta anterior"}</strong>
+      {contents}
+    </article>
+  );
+}
+
 function DocumentText({ text, formatted }: { text: string; formatted: boolean }) {
   if (!formatted) return <>{text}</>;
   // DOCX supports only bold, italic and escaped text. Treat every other tag as text.
@@ -143,7 +265,7 @@ export function SegmentRow({
   const related = selected
     ? terms.filter((t) => b.source.toLocaleLowerCase().includes(t.source.toLocaleLowerCase()))
     : [];
-  const preview = selected && !!suggestion && !editingProposal;
+  const preview = selected && !!suggestion && !suggestion.issues?.length && !editingProposal;
   const warnings = selected
     ? b.qa?.map((q, i) => ({ q, i })).filter(({ q }) => q.type !== "number" || value === b.target)
     : undefined;
@@ -215,7 +337,24 @@ export function SegmentRow({
         {selected && !reader && !preview && b.meta?.kind === "docx" && /<\/?[bi]>/.test(value) && (
           <small>As marcas de negrito e itálico preservam a formatação do DOCX.</small>
         )}
-        {selected && suggestion && (
+        {selected && b.review_question && (
+          <p className="proposal" role="status">
+            Precisa de contexto · {b.review_question}
+          </p>
+        )}
+        {selected &&
+          suggestion?.issues?.map((issue) => (
+            <ReviewItem
+              key={issue.id}
+              issue={issue}
+              b={b}
+              reader={reader}
+              value={value}
+              locked={locked}
+              decide={decide}
+            />
+          ))}
+        {selected && suggestion && !suggestion.issues?.length && (
           <div className="proposal">
             <strong>Alteração proposta</strong>
             <small>
@@ -301,12 +440,30 @@ export function SegmentRow({
           <div className="hints">
             <Icon name="book" />
             <strong>Glossário</strong>
-            <span>{related.map((t) => t.source + " → " + t.target).join(" · ")}</span>
+            <span>
+              {related
+                .map(
+                  (t) =>
+                    t.source +
+                    (t.ambiguous
+                      ? " · confirma as línguas no glossário"
+                      : (t.mode === "forbidden" ? " · evitar " : " → ") + t.target),
+                )
+                .join(" · ")}
+            </span>
           </div>
         )}
         {selected && !!b.memory?.length && (
           <button className="text-action" onClick={showMemory}>
             Ver correspondências na memória
+            {b.memory
+              .filter((m) => m.conflict)
+              .map((m) => (
+                <span key={m.id}>
+                  {" "}
+                  · {m.name} diverge do glossário («{m.target}»)
+                </span>
+              ))}
           </button>
         )}
         {!!warnings?.length && (

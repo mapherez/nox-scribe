@@ -24,11 +24,11 @@ A inferência fica na máquina do utilizador. O primeiro servidor suportado é o
 - [x] E0 — Reproduzir os problemas e preparar testes isolados.
 - [x] E1 — Fixar línguas e versões e impedir uma entrega indevida.
 - [x] E2 — Proteger ficheiros e confirmar o alinhamento de traduções externas.
-- [ ] E3 — Unificar as verificações e as decisões sobre avisos.
-- [ ] E4 — Dar contexto útil, terminologia e memória ao modelo.
-- [ ] E5 — Rever problema a problema e facilitar a leitura humana.
-- [ ] E6 — Isolar o oMLX e encadear tradução e revisão com retoma.
-- [ ] E7 — Validar o percurso completo, desempenho e atualização.
+- [x] E3 — Unificar as verificações e as decisões sobre avisos.
+- [x] E4 — Dar contexto útil, terminologia e memória ao modelo.
+- [x] E5 — Rever problema a problema e facilitar a leitura humana.
+- [x] E6 — Isolar o oMLX e encadear tradução e revisão com retoma.
+- [x] E7 — Validar o percurso completo, desempenho e atualização.
 
 **Registo de execução** —
 
@@ -38,6 +38,14 @@ A inferência fica na máquina do utilizador. O primeiro servidor suportado é o
 - E2 · 2026-12-21 · TXT/Markdown protegidos, regiões DOCX e pré-visualização externa com confirmação. Passaram testes de CRLF, listas após edição, proposta e anulação, estilos desligados, entidades, âncoras, tabelas, exclusões, pares trocados em Chrome e preservação da ordem no destino. A primeira diferença estrutural é indicada e o teste da API confirmou que guardar uma lacuna, reabrir e corrigir os pares mantém as posições. O ensaio adicional de campo DOCX com vários parágrafos e cores diferentes passou. Segue E3. Word e LibreOffice não encontrados em `/Applications`.
 - E3 · 2026-12-21 · Em curso. Contrato partilhado, controlos na importação, aprovação e entrega, verificação sem IA e ligações entre repetições. A amostra deteta 6, 7, 8, 10 e 14 sem falsos alertas nos controlos. Falta individualizar ocorrências múltiplas, ampliar os casos ambíguos, nomes e tratamento e concluir a matriz de decisões. Dos casos iniciais de E4/E5, passaram a vizinhança útil e a pré-visualização dos riscos da proposta. E4–E7 continuam por concluir.
 - Medição intermédia · 2026-12-21 · Mesmos comandos de E0. 0,027 / 0,618 / 2,438 / 9,690 s e 2 596 050 / 65 480 250 / 264 208 500 / 1 061 417 000 bytes. Listagens 104 / 388 / 864 / 1707 µs, resposta inalterada com 0 bytes. A lista ainda lê os blocos. Inferência simulada, sem ensaio linguístico real. Passaram `npm run prepush`, `go vet ./...`, testes Go sem cache, 38 testes Python, 14 da interface, 16 no Chrome e `git diff --check`. Compose validado com dados fictícios. Imagem construída e worker `--once` iniciado sem rede, com fila sintética vazia. A integração completa API → SQLite → Python foi testada localmente fora do contentor.
+
+- E3 · 2026-12-22 · Contrato Go/Python por ocorrência, incluindo valores ambíguos, limites de palavra, decisões específicas e variações intencionais. A3 passou com as duas amostras e com uma dispensa criada na API e conservada na exportação Python. Nomes e tratamento são indícios heurísticos.
+- E4 · 2026-12-22 · Esquema 2. A4 com pedidos simulados de tradução e revisão, vizinhos Markdown, referência aprovada, memória validada por par, conflito terminológico, instruções no texto e recuperação de limites. Testes Go das permissões, alteração de termos e conflitos de versão. Chrome confirmou validação e criação no glossário. Orçamento estimado em bytes, sem contador de tokens do servidor.
+- E5 · 2026-12-22 · A5 com respostas simuladas, correções independentes, decisão individual, revisão repetida, edição concorrente, pedido de contexto, falhas e anulação seletiva. A amostra de revisão mantém os cinco alertas após a revisão e reconhece as propostas simuladas de sentido. Leitura corrida e regresso por teclado em duas larguras no Chrome. Passaram prepush, vet, testes Go sem cache e Chrome (18/18). Sem ensaio linguístico real.
+- E6 · 2026-12-22 · A6 em Go, Python e Chrome. Modelos e Thinking por fase, diagnóstico sintético, recusa de chave e memória insuficiente simuladas, cancelamento e interrupções. Seleção por ID, pausa aos cinco, retoma, duplo clique, falha ao criar a revisão, reinício e edição concorrente. A tarefa seguinte e o fecho da anterior partilham a transação. No ensaio das 16 passagens, a API e o worker fizeram 16 traduções e 16 revisões locais simuladas, com dez propostas e seis controlos. A aplicação individual das propostas manteve a aprovação separada. A versão final reimportada conservou a ordem, os valores e as variáveis.
+- E7 · 2026-12-22 · Listagem com contadores e worker com releitura por revisão. A primeira medição com contexto por segmento chegou a 13,111 s para 2 000 segmentos. Após a otimização, as medianas nas mesmas condições de E0 foram 0,023 / 0,373 / 1,458 / 5,870 s e 2 596 050 / 65 480 250 / 264 208 500 / 1 061 417 000 bytes. Listagens 77 / 78 / 76 / 80 µs, resposta 304 com 0 bytes nos quatro tamanhos. A escrita completa da lista de blocos continua a ter custo acumulado quadrático.
+
+- Fecho · 2026-12-22 · Passaram `npm run prepush`, `go vet ./...`, `go test -count=1 ./cmd/... ./internal/...`, 55 testes Python, 14 da interface, 18 no Chrome e `git diff --check`. Compose validado com configuração fictícia. A imagem final criou o esquema 2 e processou uma importação e uma exportação com `--once` sem rede. A cópia foi reposta noutro diretório temporário do contentor, mantendo o caminho interno. Conferidos o original, a versão final, a integridade SQLite, as chaves externas e o novo arranque do worker. Migrações sintéticas de versões 0 e 1 verificadas em Go. Nenhum volume real ou serviço de autenticação foi utilizado. Ficam para validação humana o oMLX real, a qualidade linguística e a abertura dos DOCX em Word ou LibreOffice.
 
 ## O que já existe e deve continuar a funcionar
 

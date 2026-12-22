@@ -12,7 +12,7 @@ func needsPairs(blocks []block) bool {
 
 // Only the original moves. IDs, protected layout and file offsets belong to
 // the translation and must survive a correction of the bilingual mapping.
-func alignPairs(blocks []block, pairs []int, pending bool, format string, terms []termRule) bool {
+func alignPairs(id string, blocks []block, pairs []int, pending bool, format string, terms []termRule) bool {
 	type original struct {
 		text                string
 		path, rich, heading any
@@ -51,7 +51,7 @@ func alignPairs(blocks []block, pairs []int, pending bool, format string, terms 
 			src := originals[index]
 			b.Source = src.text
 			meta["source_path"], meta["rich_source"], meta["heading"] = src.path, src.rich, src.heading
-			b.QA = checkedQA(*b, format, terms)
+			b.QA = checkedQA(id, *b, format, terms)
 		}
 	}
 	return true

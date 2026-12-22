@@ -7,11 +7,14 @@ export type User = {
 };
 export const languagePattern = "[a-zA-Z]{2,3}(-[a-zA-Z]{4})?(-([a-zA-Z]{2}|[0-9]{3}))?";
 export type Project = {
+  review_model?: string;
   has_documents?: boolean;
   id: string;
   name: string;
   kind: string;
   context: string;
+  address?: string;
+  spelling?: string;
   tone: string;
   audience: string;
   source_lang: string;
@@ -21,6 +24,9 @@ export type Project = {
 };
 export type Named = { id: string; name: string };
 export type Term = {
+  glossary_id?: string;
+  version?: number;
+  ambiguous?: boolean;
   id: string;
   source: string;
   target: string;
@@ -29,7 +35,22 @@ export type Term = {
   alternatives?: string[];
 };
 type QA = { id?: string; type: string; message: string; dismissed?: boolean; reason?: string };
+export type Finding = {
+  id: string;
+  job_id?: string;
+  base_version: number;
+  before: string;
+  after: string;
+  source_span?: string;
+  explanation: string;
+  severity: string;
+  category: string;
+  proposed: string;
+  qa?: QA[];
+};
 export type Block = {
+  review_question?: string;
+  review_job?: string;
   version?: number;
   reviewed_version?: number;
   id: string;
@@ -37,6 +58,7 @@ export type Block = {
   target: string;
   status: string;
   suggestion?: {
+    issues?: Finding[];
     category: string;
     severity: string;
     explanation: string;
@@ -46,7 +68,13 @@ export type Block = {
     base_version?: number;
   } | null;
   qa?: QA[];
-  memory?: { id: string; target: string; name: string; origin_document: string }[];
+  memory?: {
+    conflict?: boolean;
+    id: string;
+    target: string;
+    name: string;
+    origin_document: string;
+  }[];
   meta?: {
     pair_index?: number;
     unmatched?: "source" | "target";
@@ -67,6 +95,7 @@ export type Doc = {
   source_lang?: string;
   target_lang?: string;
   pair_reason?: string;
+  consistency?: { id: string; label: string; blocks: string[]; accepted?: boolean }[];
   divergences?: string[][];
   blockers?: { code: string; block_id: string; message: string; action: string }[];
   id: string;
@@ -81,6 +110,14 @@ export type Doc = {
   progress?: Progress;
 };
 export type Job = {
+  diagnostics?: {
+    prompt_version?: number;
+    temperature?: number;
+    parameters_confirmed?: boolean;
+    error_class?: string;
+  };
+  parent_job?: string;
+  results?: Record<string, number>;
   id: string;
   kind: string;
   status: string;

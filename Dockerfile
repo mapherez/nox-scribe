@@ -19,7 +19,7 @@ RUN groupadd -g 10001 noxsuite && useradd -u 10004 -g 10001 -M -r scribe \
   && chown -R 10004:10001 /data /run/nox-suite /run/nox-auth-admin /srv/nox-scribe
 COPY --from=api /out/nox-scribe /usr/local/bin/nox-scribe
 COPY --from=web /build/web/dist/ /srv/nox-scribe/web/
-COPY internal/app/quality.json worker/scribe_worker.py worker/text_layout.py /srv/nox-scribe/
+COPY internal/app/quality.json worker/scribe_worker.py worker/text_layout.py worker/prompt_context.py worker/review_contract.py worker/pipeline.py worker/omlx.py /srv/nox-scribe/
 USER 10004:10001
 ENV NOX_SCRIBE_DATA_DIR=/data NOX_SCRIBE_WEB_DIR=/srv/nox-scribe/web PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8080

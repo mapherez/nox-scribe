@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import type { LeaveGuard } from "./Editor";
 import { request } from "./api";
 import { ProjectSettings } from "./ProjectSettings";
-import { ThinkingSelect } from "./JobControls";
+import { PipelineOptions, ThinkingSelect } from "./JobControls";
 import { Icon, Meter, Modal, RouteLink, Search } from "./ui";
 import {
   docState,
@@ -525,6 +525,10 @@ export type ImportDraft = {
   mode: "translation" | "review";
   thinking: Thinking;
   whole: boolean;
+  pipeline?: boolean;
+  reviewModel?: string;
+  reviewThinking?: Thinking;
+  sample?: boolean;
   projectId: string;
   format: Format;
   name: string;
@@ -697,6 +701,13 @@ function ImportDocument({
     data.set("mode", mode);
     data.set("format", format);
     data.set("start", String(whole));
+    if (whole && mode === "translation" && draft.pipeline) {
+      data.set("pipeline", "true");
+      data.set("review_model", draft.reviewModel ?? project.review_model ?? "");
+      if (draft.reviewThinking && draft.reviewThinking !== "default")
+        data.set("review_thinking", String(draft.reviewThinking === "on"));
+      if (draft.sample) data.set("sample", "true");
+    }
     if (whole && thinking !== "default") data.set("enable_thinking", String(thinking === "on"));
     if (original) data.set("source_file", original);
     else data.set("source_text", source);
@@ -840,6 +851,16 @@ function ImportDocument({
             {issue}
           </p>
         )}
+        <details>
+          <summary>
+            Perfil · {profileKinds[project.kind]} · {project.source_lang} → {project.target_lang}
+          </summary>
+          <p>Público · {project.audience || "Geral"}</p>
+          <p>Tom · {project.tone || "Natural"}</p>
+          <p>Tratamento · {project.address || "Conforme o original"}</p>
+          <p>Ortografia · {project.spelling || language(project.target_lang)}</p>
+          <p>Instruções · {project.context || "Sem instruções adicionais"}</p>
+        </details>
         <fieldset className="intake-task">
           <legend>Depois de importar</legend>
           <label>
@@ -855,11 +876,32 @@ function ImportDocument({
             <input
               type="radio"
               name="scope"
-              checked={whole}
-              onChange={() => change({ whole: true })}
+              checked={whole && (!draft.pipeline || mode === "review")}
+              onChange={() => change({ whole: true, pipeline: false })}
             />
             {mode === "review" ? "Rever o documento inteiro" : "Traduzir o documento inteiro"}
           </label>
+          {mode === "translation" && (
+            <label>
+              <input
+                type="radio"
+                name="scope"
+                checked={whole && !!draft.pipeline}
+                onChange={() => change({ whole: true, pipeline: true })}
+              />{" "}
+              Traduzir e rever
+            </label>
+          )}
+          {mode === "translation" && whole && draft.pipeline && (
+            <PipelineOptions
+              model={project.model}
+              reviewModel={draft.reviewModel ?? project.review_model ?? ""}
+              reviewThinking={draft.reviewThinking || "default"}
+              sample={!!draft.sample}
+              change={change}
+              summary="Documento inteiro · contagem após a importação"
+            />
+          )}
           {whole && (
             <ThinkingSelect value={thinking} onChange={(thinking) => change({ thinking })} />
           )}
@@ -872,7 +914,9 @@ function ImportDocument({
                 ? "Só importar"
                 : mode === "review"
                   ? "Importar e iniciar revisão"
-                  : "Importar e traduzir"}
+                  : draft.pipeline
+                    ? "Importar, traduzir e rever"
+                    : "Importar e traduzir"}
           </button>
         </div>
       </form>

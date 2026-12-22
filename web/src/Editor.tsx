@@ -16,7 +16,7 @@ import {
 import { HttpError, request, readIfChanged } from "./api";
 import { Diff, SegmentRow } from "./Segments";
 import { ExportSheet } from "./ExportSheet";
-import { JobProgress, ThinkingSelect } from "./JobControls";
+import { JobProgress, PipelineOptions, ThinkingSelect } from "./JobControls";
 import { Drafts } from "./drafts";
 import { Icon, Meter, Modal, Notice, RouteLink, Search } from "./ui";
 import {
@@ -46,8 +46,25 @@ import {
   type Version,
 } from "./workspace";
 
-type Filter = "all" | "missing" | "pending" | "suggestions" | "warnings";
-type Panel = "verify" | "undo" | "export" | "history" | "glossary" | "memory" | "options" | null;
+type Filter =
+  | "unreviewed"
+  | "changed"
+  | "divergent"
+  | "all"
+  | "missing"
+  | "pending"
+  | "suggestions"
+  | "warnings";
+type Panel =
+  | "reading"
+  | "verify"
+  | "undo"
+  | "export"
+  | "history"
+  | "glossary"
+  | "memory"
+  | "options"
+  | null;
 export type LeaveGuard = MutableRefObject<(() => Promise<boolean>) | null>;
 const jobLabels: Record<string, string> = {
   import: "Importação",
@@ -68,9 +85,10 @@ const changeLabels: Record<string, string> = {
   apply_suggestion: "Aplicou a proposta",
   accept_suggestion: "Aplicou e aprovou a proposta",
   reject_suggestion: "Manteve a sua versão",
+  accept_variation: "Confirmou uma variação intencional",
   dismiss_qa: "Dispensou um aviso",
 };
-function matches(b: Block, filter: Filter) {
+function matches(b: Block, filter: Filter, divergent: Set<string>) {
   switch (filter) {
     case "missing":
       return !hasTranslation(b);
@@ -78,6 +96,12 @@ function matches(b: Block, filter: Filter) {
       return b.status !== "approved" || !hasTranslation(b);
     case "suggestions":
       return !!proposal(b);
+    case "unreviewed":
+      return b.reviewed_version == null || b.reviewed_version !== (b.version ?? 0);
+    case "changed":
+      return b.reviewed_version != null && b.reviewed_version !== (b.version ?? 0);
+    case "divergent":
+      return divergent.has(b.id);
     case "warnings":
       return !!b.qa?.some((q) => !q.dismissed);
     default:
@@ -133,8 +157,16 @@ export function Editor({
   const [history, setHistory] = useState<Change[]>([]);
   const [historyFilter, setHistoryFilter] = useState<"all" | "segment">("segment");
   const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [termRevision, reloadTerms] = useState(0);
   const [terms, setTerms] = useState<Term[]>([]);
   const [model, setModel] = useState(project.model);
+  const [combined, setCombined] = useState(false);
+  const [pipeline, setPipeline] = useState({
+    reviewModel: project.review_model || "",
+    reviewThinking: "default" as Thinking,
+    sample: false,
+  });
+  const [modelError, setModelError] = useState("");
   const [thinking, setThinking] = useState<Thinking>("default");
   const [sectionId, setSectionId] = useState("");
   const [rangeStart, setRangeStart] = useState("1");
@@ -265,7 +297,7 @@ export function Editor({
   }, [guard, reader, drafts, unavailable]);
   useEffect(() => {
     let mounted = true;
-    request<Term[]>("/api/projects/" + project.id + "/terms")
+    request<Term[]>("/api/projects/" + project.id + "/terms?document=" + encodeURIComponent(id))
       .then((x) => {
         if (mounted) setTerms(x);
       })
@@ -275,7 +307,7 @@ export function Editor({
     return () => {
       mounted = false;
     };
-  }, [project.id]);
+  }, [id, project.id, termRevision]);
   useEffect(() => {
     let mounted = true;
     setResourceQuery("");
@@ -295,9 +327,14 @@ export function Editor({
     if (panel === "options" && !reader)
       request<string[]>("/api/models")
         .then((m) => {
-          if (mounted) setModels(m);
+          if (mounted) {
+            setModelError("");
+            setModels(m);
+          }
         })
-        .catch(() => {});
+        .catch((e) => {
+          if (mounted) setModelError(e.message);
+        });
     return () => {
       mounted = false;
     };
@@ -343,16 +380,20 @@ export function Editor({
     () => section?.progress ?? (scoped === segments ? progress : counts(scoped)),
     [section, scoped, segments, progress],
   );
+  const divergent = useMemo(
+    () => new Set((doc?.consistency || []).filter((g) => !g.accepted).flatMap((g) => g.blocks)),
+    [doc?.consistency],
+  );
   const visible = useMemo(
     () =>
       scoped.filter(
         (b) =>
           b.id === pinnedId ||
-          (matches(b, filter) &&
+          (matches(b, filter, divergent) &&
             (!query ||
               (b.source + " " + b.target).toLocaleLowerCase().includes(query.toLocaleLowerCase()))),
       ),
-    [scoped, filter, query, pinnedId],
+    [scoped, filter, query, pinnedId, divergent],
   );
   const active = visible.find((b) => b.id === activeId) || visible[0];
   const activeNumber = active ? numbers.get(active.id) || 1 : 0;
@@ -459,7 +500,7 @@ export function Editor({
   }
   const selectFilter = (f: Filter, scope = scoped, focus = false) => {
     setFilter(f);
-    const first = scope.find((b) => matches(b, f));
+    const first = scope.find((b) => matches(b, f, divergent));
     if (first) choose(first.id, focus);
   };
   const writing = async (fn: () => Promise<void>, { saveDrafts = true } = {}) => {
@@ -554,7 +595,7 @@ export function Editor({
     });
   }
   function start(
-    kind: "translate" | "review" | "export",
+    kind: "translate" | "translate_review" | "review" | "export",
     missingOnly = true,
     delivery?: "draft" | "final",
   ) {
@@ -564,7 +605,17 @@ export function Editor({
         kind,
         delivery,
         revision: delivery ? doc?.revision : undefined,
-        model,
+        model: kind === "review" ? pipeline.reviewModel : model,
+        ...(kind === "translate_review"
+          ? {
+              review_model: pipeline.reviewModel,
+              sample: pipeline.sample,
+              review_thinking:
+                pipeline.reviewThinking === "default"
+                  ? undefined
+                  : pipeline.reviewThinking === "on",
+            }
+          : {}),
         format: format || doc?.format,
         missing_only: kind === "translate" && missingOnly,
         section_id: kind === "export" ? undefined : section?.id,
@@ -590,8 +641,10 @@ export function Editor({
   };
   const running =
     jobs.find((j) => j.status === "running") || jobs.find((j) => j.status === "queued");
+  const paused = jobs.find((j) => j.status === "paused");
   const latestTask =
     running ||
+    paused ||
     (jobs[0] &&
     ["translate", "review"].includes(jobs[0].kind) &&
     ["done", "cancelled"].includes(jobs[0].status)
@@ -621,11 +674,19 @@ export function Editor({
   const unapproved = scopeProgress.total - scopeProgress.approved;
   const scopeName = section ? "esta secção" : customRange ? "intervalo" : "documento";
   const warnings = segments.filter((b) => b.qa?.some((q) => !q.dismissed)).length;
+  const unreviewed = scoped.filter((b) => matches(b, "unreviewed", divergent)).length;
   const filterOptions: [Filter, string, number][] = [
     ["all", "Todos", scopeProgress.total],
     ["missing", "Por traduzir", missing],
     ["pending", "Por aprovar", unapproved],
     ["suggestions", "Sugestões", scopeProgress.suggestions],
+    ["unreviewed", "Sem revisão válida", unreviewed],
+    [
+      "changed",
+      "Alterados após revisão",
+      scoped.filter((b) => matches(b, "changed", divergent)).length,
+    ],
+    ["divergent", "Divergências", scoped.filter((b) => divergent.has(b.id)).length],
     [
       "warnings",
       "Avisos",
@@ -859,6 +920,28 @@ export function Editor({
                   )}
                 </Notice>
               ))}
+            {paused && !reader && (
+              <Notice>
+                Avalia a amostra antes de continuar.
+                <div className="actions">
+                  {["resume", "cancel"].map((action) => (
+                    <button
+                      key={action}
+                      className="button"
+                      disabled={locked || !!running}
+                      onClick={() =>
+                        void writing(async () => {
+                          await request("/api/jobs/" + paused.id + "/" + action, "POST");
+                          await refresh();
+                        })
+                      }
+                    >
+                      {action === "resume" ? "Continuar pelos restantes" : "Cancelar tarefa"}
+                    </button>
+                  ))}
+                </div>
+              </Notice>
+            )}
             {failed && (
               <Notice error>
                 <strong>
@@ -867,7 +950,9 @@ export function Editor({
                 <p>{failed.error}</p>
                 {failed.total > 0 && (
                   <small>
-                    Segmentos concluídos · {failed.progress} de {failed.total}
+                    Segmentos processados · {failed.progress} de {failed.total}
+                    {failed.results?.failed ? " · Falhados · " + failed.results.failed : ""}
+                    {failed.results?.stale ? " · Desatualizados · " + failed.results.stale : ""}
                   </small>
                 )}
                 {failed.kind === "import" && !reader && (
@@ -997,6 +1082,15 @@ export function Editor({
                       >
                         Rever {scopeName}
                       </button>
+                      {doc.mode === "translation" && (
+                        <button
+                          className="button"
+                          disabled={!!running || !!paused || locked || !unapproved}
+                          onClick={() => setCombined(true)}
+                        >
+                          Traduzir e rever
+                        </button>
+                      )}
                     </div>
                     <button
                       className="text-action"
@@ -1118,6 +1212,10 @@ export function Editor({
                         {currentCount} de {scopeProgress.total}{" "}
                         {showProgress ? "aprovados" : "traduzidos"}
                       </span>
+                      <small>
+                        {scoped.length - unreviewed} versões revistas pela IA ·{" "}
+                        {scopeProgress.approved} aprovadas
+                      </small>
                       <Meter
                         value={currentCount}
                         total={scopeProgress.total}
@@ -1131,6 +1229,10 @@ export function Editor({
                       role="group"
                       aria-label="Ferramentas do documento"
                     >
+                      <button onClick={() => setPanel("reading")}>
+                        <Icon name="book" />
+                        Leitura corrida
+                      </button>
                       <button onClick={() => setPanel("glossary")}>
                         <Icon name="book" />
                         Glossário
@@ -1243,6 +1345,18 @@ export function Editor({
       )}
       {excerpt && doc && !reader && (
         <MemoryExcerpt
+          glossary={
+            user.Owner
+              ? {
+                  project,
+                  terms,
+                  updated: () => {
+                    reloadTerms((n) => n + 1);
+                    void refresh();
+                  },
+                }
+              : undefined
+          }
           block={excerpt.block}
           pick={excerpt.pick}
           number={excerpt.number}
@@ -1254,6 +1368,49 @@ export function Editor({
             setExcerpt(null);
           }}
         />
+      )}
+      {combined && !reader && (
+        <Modal title="Traduzir e rever" onClose={() => setCombined(false)}>
+          <div className="stack">
+            <p>
+              As edições e aprovações são preservadas. A revisão começa quando a seleção estiver
+              preenchida.
+            </p>
+            <label>
+              Modelo de tradução
+              <input
+                value={model}
+                placeholder="Predefinição do projeto"
+                onChange={(e) => setModel(e.target.value)}
+              />
+            </label>
+            <ThinkingSelect value={thinking} onChange={setThinking} />
+            <PipelineOptions
+              model={model}
+              {...pipeline}
+              change={(v) => setPipeline((p) => ({ ...p, ...v }))}
+              summary={
+                (section?.title ||
+                  (customRange ? "Segmentos " + from + "–" + to : "Documento inteiro")) +
+                " · " +
+                missing +
+                " por traduzir · " +
+                unapproved +
+                " a rever"
+              }
+            />
+            <button
+              className="button primary"
+              disabled={!!running || locked || !unapproved}
+              onClick={() => {
+                setCombined(false);
+                start("translate_review");
+              }}
+            >
+              Iniciar tradução e revisão
+            </button>
+          </div>
+        </Modal>
       )}
       {panel === "undo" && doc && !reader && (
         <UndoTask
@@ -1271,6 +1428,7 @@ export function Editor({
             {
               export: reader ? "Versões disponíveis" : "Exportar documento",
               history: "Histórico de alterações",
+              reading: "Leitura corrida",
               verify: "Verificar documento",
               glossary: "Glossário do projeto",
               memory: "Memória de tradução",
@@ -1283,6 +1441,32 @@ export function Editor({
             <Notice error onClose={() => setError("")}>
               {error}
             </Notice>
+          )}
+          {panel === "reading" && (
+            <div className="continuous-reading" lang={doc.target_lang || project.target_lang}>
+              {scoped.map((b) => {
+                const text =
+                  plainDocumentText(
+                    reader ? b.target : (drafts.draft(b.id)?.value ?? b.target),
+                    doc.format === "docx",
+                  ) || "Por traduzir";
+                return (
+                  <article key={b.id}>
+                    {b.meta?.heading ? <h3>{text}</h3> : <p className="prose">{text}</p>}
+                    <button
+                      className="text-action"
+                      onClick={() => {
+                        setPanel(null);
+                        choose(b.id, true);
+                        setPinnedId(b.id);
+                      }}
+                    >
+                      Voltar ao segmento {numbers.get(b.id)}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
           )}
           {panel === "verify" && (
             <div className="stack">
@@ -1306,20 +1490,52 @@ export function Editor({
                       .join(" · ")}
                   </button>
                 ))}
-              {!!doc.divergences?.length && <h3>Traduções diferentes do mesmo original</h3>}
-              {doc.divergences?.map((group) => (
-                <article key={group[0]} className="stack">
-                  <strong>{segments[(numbers.get(group[0]) || 1) - 1]?.source}</strong>
-                  {group.map((blockId) => (
-                    <button
-                      key={blockId}
-                      className="text-action"
-                      onClick={() => showSegment(blockId)}
+              {!!doc.consistency?.length && <h3>Divergências a conferir</h3>}
+              {doc.consistency?.map((group) => (
+                <article key={group.id} className="stack">
+                  <strong>
+                    {group.label}
+                    {group.accepted ? " · Variação confirmada" : ""}
+                  </strong>
+                  {group.blocks.map((blockId) => {
+                    const b = segments[(numbers.get(blockId) || 1) - 1];
+                    return (
+                      <button
+                        key={blockId}
+                        className="text-action"
+                        onClick={() => showSegment(blockId)}
+                      >
+                        Segmento {numbers.get(blockId)} · {b?.source} → {b?.target}
+                      </button>
+                    );
+                  })}
+                  {!reader && !group.accepted && (
+                    <form
+                      className="stack"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const value = new FormData(e.currentTarget).get("reason");
+                        const reason = typeof value === "string" ? value.trim() : "";
+                        if (reason)
+                          void writing(async () => {
+                            await request(path + "/blocks/" + group.blocks[0], "PATCH", {
+                              action: "accept_variation",
+                              qa_id: group.id,
+                              reason,
+                            });
+                            await refresh();
+                          });
+                      }}
                     >
-                      Segmento {numbers.get(blockId)} ·{" "}
-                      {segments[(numbers.get(blockId) || 1) - 1]?.target}
-                    </button>
-                  ))}
+                      <label>
+                        Motivo da variação
+                        <input required name="reason" />
+                      </label>
+                      <button className="button" disabled={locked}>
+                        Manter variação intencional
+                      </button>
+                    </form>
+                  )}
                 </article>
               ))}
             </div>
@@ -1396,7 +1612,10 @@ export function Editor({
                   <div className="reference-entry" key={t.id}>
                     <b>{t.source}</b>
                     <span>{t.target}</span>
-                    <small>{t.name}</small>
+                    <small>
+                      {t.name}
+                      {t.ambiguous && " · Inativo até confirmares as línguas do termo"}
+                    </small>
                   </div>
                 ))}
               {!terms.length && (
@@ -1442,20 +1661,34 @@ export function Editor({
                 </select>
               </label>
               {!reader && (
-                <label className="stack-label">
-                  Modelo para esta tarefa
-                  <input
-                    value={model}
-                    placeholder={project.model || "Padrão do servidor"}
-                    list="available-models"
-                    onChange={(e) => setModel(e.target.value)}
-                  />
-                  <datalist id="available-models">
-                    {models.map((m) => (
-                      <option key={m}>{m}</option>
-                    ))}
-                  </datalist>
-                </label>
+                <>
+                  <label className="stack-label">
+                    Modelo de tradução
+                    <input
+                      value={model}
+                      placeholder={project.model || "Padrão do servidor"}
+                      list="available-models"
+                      onChange={(e) => setModel(e.target.value)}
+                    />
+                    {modelError && <span role="alert">{modelError}</span>}
+                    <datalist id="available-models">
+                      {models.map((m) => (
+                        <option key={m}>{m}</option>
+                      ))}
+                    </datalist>
+                  </label>
+                  <label className="stack-label">
+                    Modelo de revisão
+                    <input
+                      list="available-models"
+                      placeholder={
+                        project.review_model || project.model || "Predefinição do servidor"
+                      }
+                      value={pipeline.reviewModel}
+                      onChange={(e) => setPipeline({ ...pipeline, reviewModel: e.target.value })}
+                    />
+                  </label>
+                </>
               )}
               {!reader &&
                 doc.mode === "translation" &&

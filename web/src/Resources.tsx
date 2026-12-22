@@ -2,7 +2,7 @@ import { DeleteItem } from "./Trash";
 import { useEffect, useState, type FormEvent } from "react";
 import { request } from "./api";
 import { Icon, MemoryPagination, Modal, Notice, Search, type EntriesPage } from "./ui";
-import { language, type Named, type Term, type Project } from "./workspace";
+import { languagePattern, language, type Named, type Term, type Project } from "./workspace";
 type Example = { document: string; number: number; source: string; target: string };
 type Entry = Term & { source_lang?: string; target_lang?: string };
 export function Resources({
@@ -98,6 +98,8 @@ export function Resources({
           source: form.get("source"),
           target: form.get("target") || "",
           mode: rule,
+          source_lang: form.get("source_lang"),
+          target_lang: form.get("target_lang"),
           alternatives: (typeof alternatives === "string" ? alternatives : "")
             .split(",")
             .map((x) => x.trim())
@@ -256,6 +258,14 @@ export function Resources({
                         : e.source_lang && e.target_lang
                           ? language(e.source_lang) + " → " + language(e.target_lang)
                           : ""}
+                      {glossary && (
+                        <small>
+                          {e.source_lang
+                            ? e.source_lang + " → " + e.target_lang
+                            : "Par por confirmar"}{" "}
+                          · v{e.version || 1}
+                        </small>
+                      )}
                       {!!e.alternatives?.length && (
                         <small>Alternativas: {e.alternatives.join(", ")}</small>
                       )}
@@ -327,6 +337,26 @@ export function Resources({
                 <label>
                   Expressão original
                   <input name="source" required autoFocus />
+                </label>
+                <label>
+                  Língua de origem
+                  <input
+                    name="source_lang"
+                    pattern={languagePattern}
+                    required
+                    placeholder="en"
+                    defaultValue={project?.source_lang}
+                  />
+                </label>
+                <label>
+                  Língua de destino
+                  <input
+                    name="target_lang"
+                    pattern={languagePattern}
+                    required
+                    placeholder="pt-PT"
+                    defaultValue={project?.target_lang}
+                  />
                 </label>
                 <label>
                   Regra

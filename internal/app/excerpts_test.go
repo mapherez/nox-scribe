@@ -77,6 +77,16 @@ func TestCuratedMemory(t *testing.T) {
 		t.Fatalf("save/retry: %v %v", entry, again)
 	}
 	verifyCount(1)
+	var count int
+	if err = db.QueryRow("SELECT count(*) FROM memory_validations").Scan(&count); err != nil || count != 0 {
+		t.Fatal(count, err)
+	}
+	validate := `{"source":"supply chain","target":"cadeia de abastecimento","base_target":"` + base + `","validate":true}`
+	call("POST", "a", validate, reader, 403)
+	call("POST", "a", validate, editor, 200)
+	if err = db.QueryRow("SELECT count(*) FROM memory_validations WHERE entry_id=? AND actor='e' AND created>0", entry["id"]).Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
 	var storedSource, storedTarget, blockStatus string
 	if err = db.QueryRow("SELECT source,target,(SELECT json_extract(blocks,'$[0].status') FROM documents) FROM memory_entries").Scan(&storedSource, &storedTarget, &blockStatus); err != nil || storedSource != "supply chain" || storedTarget != "cadeia de abastecimento" || blockStatus != "draft" {
 		t.Fatalf("saved %q %q, status %q (%v)", storedSource, storedTarget, blockStatus, err)

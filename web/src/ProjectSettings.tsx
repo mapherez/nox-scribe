@@ -39,7 +39,7 @@ export function ProjectSettings({
           .then((list) => {
             if (live) setAvailableModels(list);
           })
-          .catch(() => {});
+          .catch(onError);
     } else {
       Promise.all([
         request<typeof attached & { names: { glossaries: Named[]; memories: Named[] } }>(
@@ -193,7 +193,7 @@ export function ProjectSettings({
                 </label>
               </div>
               <label>
-                Contexto
+                Contexto e instruções
                 <textarea
                   disabled={!user.Owner}
                   value={form.context}
@@ -214,6 +214,34 @@ export function ProjectSettings({
                   disabled={!user.Owner}
                   value={form.audience}
                   onChange={(e) => setForm({ ...form, audience: e.target.value })}
+                />
+              </label>
+              <label>
+                Forma de tratamento
+                <input
+                  disabled={!user.Owner}
+                  placeholder="Por exemplo, tratar por tu"
+                  value={form.address || ""}
+                  onChange={(e) => setForm({ ...form, address: e.target.value })}
+                />
+              </label>
+              <label>
+                Ortografia
+                <input
+                  disabled={!user.Owner}
+                  placeholder="Por exemplo, Acordo Ortográfico de 1990"
+                  value={form.spelling || ""}
+                  onChange={(e) => setForm({ ...form, spelling: e.target.value })}
+                />
+              </label>
+              <label>
+                Modelo de revisão (opcional)
+                <input
+                  disabled={!user.Owner}
+                  value={form.review_model || ""}
+                  list="project-models"
+                  onChange={(e) => setForm({ ...form, review_model: e.target.value })}
+                  placeholder="Herdar o modelo principal"
                 />
               </label>
               <label>

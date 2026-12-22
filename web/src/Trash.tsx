@@ -20,6 +20,7 @@ type Item = {
   created?: number;
   counts?: Record<string, number>;
   shared?: string[];
+  shared_entries?: number;
   files?: number;
   uses?: number;
   terms?: number;
@@ -109,6 +110,9 @@ function Confirm({
             {detail.kind === "memory" && <p>Entradas incluídas · {detail.counts?.entry || 0}</p>}
             {detail.terms != null && <p>Termos incluídos · {detail.terms}</p>}
             {detail.uses != null && <p>Projetos que utilizam esta coleção · {detail.uses}</p>}
+            {!!detail.shared_entries && (
+              <p>Excertos partilhados que permanecem noutras memórias · {detail.shared_entries}</p>
+            )}
             {!!detail.shared?.length && (
               <p>Recursos que continuam disponíveis · {detail.shared.join(", ")}</p>
             )}

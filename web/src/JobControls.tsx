@@ -30,6 +30,69 @@ export function ThinkingSelect({
   );
 }
 
+export function PipelineOptions({
+  model,
+  reviewModel,
+  reviewThinking,
+  sample,
+  change,
+  summary,
+}: {
+  model: string;
+  reviewModel: string;
+  reviewThinking: Thinking;
+  sample: boolean;
+  summary: string;
+  change: (v: { reviewModel?: string; reviewThinking?: Thinking; sample?: boolean }) => void;
+}) {
+  return (
+    <div className="stack">
+      <small>
+        {summary} · Tradução com {model || "o modelo predefinido"}
+      </small>
+      <label>
+        Modelo de revisão
+        <input
+          value={reviewModel}
+          placeholder="Predefinição do projeto"
+          onChange={(e) => change({ reviewModel: e.target.value })}
+        />
+      </label>
+      <label>
+        Raciocínio na revisão
+        <select
+          value={reviewThinking}
+          onChange={(e) => change({ reviewThinking: e.target.value as Thinking })}
+        >
+          <option value="default">Predefinição do modelo</option>
+          <option value="on">Ativado</option>
+          <option value="off">Desativado</option>
+        </select>
+      </label>
+      <label>
+        <input
+          type="checkbox"
+          checked={sample}
+          onChange={(e) => change({ sample: e.target.checked })}
+        />{" "}
+        Parar para avaliar após os primeiros cinco segmentos da primeira fase
+      </label>
+    </div>
+  );
+}
+
+const outcomes: Record<string, string> = {
+  translated: "Traduzidos",
+  preserved: "Mantidos",
+  approved: "Já aprovados",
+  clear: "Revistos sem propostas",
+  issues: "Com propostas",
+  context: "Pedem contexto",
+  stale: "Desatualizados",
+  failed: "Falhados",
+  undone: "Anulados",
+};
+
 function duration(seconds: number) {
   const s = Math.max(0, Math.round(seconds));
   if (s < 60) return s + " s";
@@ -38,6 +101,7 @@ function duration(seconds: number) {
 }
 
 function phaseLabel(job: Job) {
+  if (job.status === "paused") return "Amostra pronta";
   if (job.status === "cancelled") return "Cancelada";
   if (job.status === "done") return "Concluída";
   if (job.status === "queued") return "Em fila";
@@ -114,9 +178,16 @@ export function JobProgress({
         </span>
         {job.total > 0 && (
           <span>
-            Segmentos concluídos · {job.progress} de {job.total}
+            Segmentos processados · {job.progress} de {job.total}
           </span>
         )}
+        {job.parent_job && <span>Revisão após tradução</span>}
+        {Object.entries(job.results || {}).map(([key, n]) => (
+          <span key={key}>
+            {outcomes[key] || key} · {n}
+          </span>
+        ))}
+        {ai && job.total > job.progress && <span>Por processar · {job.total - job.progress}</span>}
         {!!remaining && <span>Cerca de {duration(remaining)} para terminar</span>}
       </div>
       {active && job.total > 0 && <Meter value={job.progress} total={job.total} label={label} />}
@@ -132,6 +203,16 @@ export function JobProgress({
             <Icon name="chevron" /> Detalhes da tarefa
           </summary>
           <div className="job-details">
+            {job.model && <span>Modelo pedido · {job.model}</span>}
+            {job.diagnostics?.prompt_version && (
+              <span>
+                Instruções v{job.diagnostics.prompt_version} · temperatura{" "}
+                {job.diagnostics.temperature} ·{" "}
+                {job.diagnostics.parameters_confirmed
+                  ? "parâmetros confirmados"
+                  : "parâmetros sem confirmação do servidor"}
+              </span>
+            )}
             {active && !!job.started && (
               <span>Tempo decorrido · {duration(now - job.started)}</span>
             )}

@@ -142,20 +142,31 @@ func (s *server) projectTerms(w http.ResponseWriter, r *http.Request, p principa
 	if !s.requireProject(w, p, id, false) {
 		return
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.source,t.target,t.mode,g.name FROM live_glossary_terms t JOIN project_glossaries a ON a.glossary_id=t.glossary_id JOIN live_glossaries g ON g.id=t.glossary_id WHERE a.project_id=? ORDER BY t.source,g.name`, id)
+	const columns = "SELECT id,source,target,mode,name,glossary_id,version,alternatives,ambiguous FROM "
+	query := columns + "project_rules WHERE project_id=?"
+	args := []any{id}
+	if doc := r.URL.Query().Get("document"); doc != "" {
+		query = columns + "document_rules WHERE project_id=? AND document_id=?"
+		args = append(args, doc)
+	}
+	rows, err := s.db.Query(query+" ORDER BY source,name", args...)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	defer rows.Close()
-	terms := []map[string]string{}
+	terms := []map[string]any{}
 	for rows.Next() {
-		var term, src, dst, mode, name string
-		if err := rows.Scan(&term, &src, &dst, &mode, &name); err != nil {
+		var term, src, dst, mode, name, g, alt string
+		var version int
+		var ambiguous bool
+		if err := rows.Scan(&term, &src, &dst, &mode, &name, &g, &version, &alt, &ambiguous); err != nil {
 			dbError(w, err)
 			return
 		}
-		terms = append(terms, map[string]string{"id": term, "source": src, "target": dst, "mode": mode, "name": name})
+		var alternatives []string
+		json.Unmarshal([]byte(alt), &alternatives)
+		terms = append(terms, map[string]any{"glossary_id": g, "alternatives": alternatives, "version": version, "ambiguous": ambiguous, "id": term, "source": src, "target": dst, "mode": mode, "name": name})
 	}
 	if err := rows.Err(); err != nil {
 		dbError(w, err)

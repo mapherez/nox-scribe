@@ -56,7 +56,7 @@ func (s *server) listTerms(w http.ResponseWriter, r *http.Request, p principal) 
 		writeError(w, 404, "glossary unavailable")
 		return
 	}
-	rows, err := s.db.Query("SELECT id,source,target,alternatives,mode FROM live_glossary_terms WHERE glossary_id=? ORDER BY source", id)
+	rows, err := s.db.Query("SELECT id,source,target,alternatives,mode,source_lang,target_lang,version FROM live_glossary_terms WHERE glossary_id=? ORDER BY source", id)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -64,11 +64,12 @@ func (s *server) listTerms(w http.ResponseWriter, r *http.Request, p principal) 
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var term, src, dst, alt, mode string
-		if rows.Scan(&term, &src, &dst, &alt, &mode) == nil {
+		var term, src, dst, alt, mode, sl, tl string
+		var version int
+		if rows.Scan(&term, &src, &dst, &alt, &mode, &sl, &tl, &version) == nil {
 			var alternatives []string
 			json.Unmarshal([]byte(alt), &alternatives)
-			out = append(out, map[string]any{"id": term, "source": src, "target": dst, "alternatives": alternatives, "mode": mode})
+			out = append(out, map[string]any{"id": term, "source": src, "target": dst, "alternatives": alternatives, "mode": mode, "source_lang": sl, "target_lang": tl, "version": version})
 		}
 	}
 	writeJSON(w, 200, out)
@@ -80,6 +81,9 @@ func (s *server) addTerm(w http.ResponseWriter, r *http.Request, p principal) {
 		return
 	}
 	var v struct {
+		SourceLang   string   `json:"source_lang"`
+		TargetLang   string   `json:"target_lang"`
+		Version      int      `json:"version"`
 		Source       string   `json:"source"`
 		Target       string   `json:"target"`
 		Alternatives []string `json:"alternatives"`
@@ -89,17 +93,75 @@ func (s *server) addTerm(w http.ResponseWriter, r *http.Request, p principal) {
 		writeError(w, 400, "invalid glossary term")
 		return
 	}
+	v.Source, v.Target = strings.TrimSpace(v.Source), strings.TrimSpace(v.Target)
 	if v.Mode == "preserve" {
 		v.Target = v.Source
+		v.Alternatives = nil
 	}
-	alt, _ := json.Marshal(v.Alternatives)
-	term := randomHex(16)
-	_, err := s.db.Exec("INSERT INTO glossary_terms(id,glossary_id,source,target,alternatives,mode) VALUES(?,?,?,?,?,?)", term, id, v.Source, v.Target, string(alt), v.Mode)
+	alternatives := []string{}
+	for _, a := range v.Alternatives {
+		if a = strings.TrimSpace(a); a != "" {
+			alternatives = append(alternatives, a)
+		}
+	}
+	alt, _ := json.Marshal(alternatives)
+	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
-	writeJSON(w, 201, map[string]string{"id": term})
+	defer tx.Rollback()
+	if v.SourceLang == "" && v.TargetLang == "" {
+		err = tx.QueryRow("SELECT source_lang,target_lang FROM glossary_pairs WHERE glossary_id=? GROUP BY glossary_id HAVING count(*)=1", id).Scan(&v.SourceLang, &v.TargetLang)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			dbError(w, err)
+			return
+		}
+	}
+	if !languageCode.MatchString(v.SourceLang) || !languageCode.MatchString(v.TargetLang) {
+		writeError(w, 400, "Escolhe as línguas deste termo.")
+		return
+	}
+	term := r.PathValue("term")
+	var other string
+	err = tx.QueryRow(`SELECT t.target FROM live_glossary_terms t WHERE t.id<>? AND (t.glossary_id=? OR t.glossary_id IN
+    (SELECT b.glossary_id FROM project_glossaries a JOIN project_glossaries b ON a.project_id=b.project_id WHERE a.glossary_id=?))
+    AND t.source=? COLLATE NOCASE AND (t.source_lang='' OR (t.source_lang=? AND t.target_lang=?))
+    AND (t.mode='forbidden')=(?='forbidden') LIMIT 1`, term, id, id, v.Source, v.SourceLang, v.TargetLang, v.Mode).Scan(&other)
+	if err == nil {
+		writeError(w, 409, "Já existe uma regra para esta expressão com «"+other+"». Edita a regra ou acrescenta uma alternativa.")
+		return
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		dbError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if r.Method == http.MethodPatch {
+		result, err := tx.Exec(`UPDATE glossary_terms SET source=?,target=?,alternatives=?,mode=?,source_lang=?,target_lang=?,version=version+1
+        WHERE id=? AND glossary_id=? AND version=? AND id IN (SELECT id FROM live_glossary_terms)`, v.Source, v.Target, string(alt), v.Mode, v.SourceLang, v.TargetLang, term, id, v.Version)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
+			writeError(w, 409, "O termo mudou. Volta a abrir o glossário.")
+			return
+		}
+		status = http.StatusOK
+	} else {
+		term = randomHex(16)
+		_, err = tx.Exec("INSERT INTO glossary_terms(id,glossary_id,source,target,alternatives,mode,source_lang,target_lang) VALUES(?,?,?,?,?,?,?,?)", term, id, v.Source, v.Target, string(alt), v.Mode, v.SourceLang, v.TargetLang)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, status, map[string]string{"id": term})
 }
 func (s *server) deleteTerm(w http.ResponseWriter, r *http.Request, p principal) {
 	id := r.PathValue("glossary")
@@ -338,6 +400,9 @@ func (s *server) changePromotion(w http.ResponseWriter, r *http.Request, p princ
 		}
 	} else {
 		err = nil
+	}
+	if err == nil && include {
+		_, err = tx.Exec("INSERT OR IGNORE INTO memory_validations SELECT ?,actor,created FROM memory_validations WHERE entry_id=?", id, entry)
 	}
 	if err == nil && include != exists {
 		_, err = tx.Exec(bumpTrashVersion)

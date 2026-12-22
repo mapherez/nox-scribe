@@ -2,7 +2,7 @@ import type { ExcerptPick } from "./ExcerptSelection";
 import { useEffect, useRef, useState } from "react";
 import { request } from "./api";
 import { Icon, Modal, Notice } from "./ui";
-import { plainDocumentText, type Block } from "./workspace";
+import { plainDocumentText, type Block, type Project, type Term } from "./workspace";
 
 function ExcerptField({
   label,
@@ -71,6 +71,7 @@ function ExcerptField({
 }
 
 export function MemoryExcerpt({
+  glossary,
   block,
   number,
   docx,
@@ -79,6 +80,7 @@ export function MemoryExcerpt({
   close,
   done,
 }: {
+  glossary?: { project: Project; terms: Term[]; updated: () => void };
   block: Block;
   number: number;
   docx: boolean;
@@ -93,12 +95,22 @@ export function MemoryExcerpt({
   const [target, setTarget] = useState(pick?.side === "target" ? pick.text : "");
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const [validate, setValidate] = useState(false);
+  const [asTerm, setAsTerm] = useState(false);
+  const [rule, setRule] = useState("translate");
   const whole = (!pick && !source && !target) || (source === original && target === translation);
-  const valid =
-    whole || (!!source && !!target && original.includes(source) && translation.includes(target));
+  const originalTerm = whole ? original : source;
+  const existing = glossary?.terms.find(
+    (t) =>
+      t.source.toLocaleLowerCase() === originalTerm.toLocaleLowerCase() &&
+      (t.mode === "forbidden") === (rule === "forbidden"),
+  );
+  const valid = asTerm
+    ? !!originalTerm && (rule === "preserve" || !!(whole ? translation : target))
+    : whole || (!!source && !!target && original.includes(source) && translation.includes(target));
   return (
     <Modal
-      title="Guardar na memória do projeto"
+      title={asTerm ? "Termo do projeto" : "Guardar na memória do projeto"}
       onClose={() => {
         if (!busy) close();
       }}
@@ -108,9 +120,40 @@ export function MemoryExcerpt({
         onSubmit={async (e) => {
           e.preventDefault();
           if (!valid || busy) return;
+          const data = new FormData(e.currentTarget);
           setBusy(true);
           setError("");
           try {
+            if (asTerm && glossary) {
+              const { project } = glossary;
+              const alt = data.get("alternatives");
+              const id = existing?.glossary_id || "project-" + project.id;
+              await request(
+                "/api/glossaries/" +
+                  encodeURIComponent(id) +
+                  "/terms" +
+                  (existing ? "/" + encodeURIComponent(existing.id) : ""),
+                existing ? "PATCH" : "POST",
+                {
+                  source: originalTerm,
+                  target: whole ? translation : target,
+                  mode: rule,
+                  version: existing?.version,
+                  source_lang: project.source_lang,
+                  target_lang: project.target_lang,
+                  alternatives:
+                    typeof alt === "string"
+                      ? alt
+                          .split(",")
+                          .map((a) => a.trim())
+                          .filter(Boolean)
+                      : [],
+                },
+              );
+              glossary.updated();
+              done(existing ? "Termo atualizado." : "Termo criado no glossário do projeto.");
+              return;
+            }
             const { state } = await request<{ state: string }>(
               path + "/blocks/" + encodeURIComponent(block.id) + "/memory",
               "POST",
@@ -118,16 +161,19 @@ export function MemoryExcerpt({
                 source: whole ? original : source,
                 target: whole ? translation : target,
                 base_target: block.target,
+                validate: validate || undefined,
               },
             );
             done(
-              state === "existing"
-                ? "Esta entrada já estava na memória do projeto."
-                : state === "restored"
-                  ? "Entrada reposta na memória do projeto."
-                  : whole
-                    ? "Segmento guardado na memória do projeto."
-                    : "Excerto guardado na memória do projeto.",
+              validate
+                ? "Excerto validado para reutilização."
+                : state === "existing"
+                  ? "Esta entrada já estava na memória do projeto."
+                  : state === "restored"
+                    ? "Entrada reposta na memória do projeto."
+                    : whole
+                      ? "Segmento guardado na memória do projeto."
+                      : "Excerto guardado na memória do projeto.",
             );
           } catch (err) {
             setError((err as Error).message);
@@ -143,6 +189,19 @@ export function MemoryExcerpt({
               ? "Seleciona o original que corresponde ao excerto da tradução."
               : "Seleciona uma passagem em cada língua para guardar o par."}
         </p>
+        {glossary && (
+          <label>
+            Guardar em
+            <select
+              disabled={busy}
+              value={asTerm ? "term" : "memory"}
+              onChange={(e) => setAsTerm(e.target.value === "term")}
+            >
+              <option value="memory">Memória do projeto</option>
+              <option value="term">Glossário do projeto</option>
+            </select>
+          </label>
+        )}
         <fieldset disabled={busy} className="excerpt-fields">
           <ExcerptField
             label="Original"
@@ -159,6 +218,46 @@ export function MemoryExcerpt({
             initiallyPicked={pick?.side === "target"}
           />
         </fieldset>
+        {asTerm ? (
+          <>
+            <label>
+              Regra
+              <select value={rule} disabled={busy} onChange={(e) => setRule(e.target.value)}>
+                <option value="translate">Preferido</option>
+                <option value="mandatory">Obrigatório</option>
+                <option value="preserve">Manter original</option>
+                <option value="forbidden">Proibido</option>
+              </select>
+            </label>
+            {existing && (
+              <p role="status">
+                Já existe em {existing.name} · «{existing.target}» (v{existing.version}). Ao
+                guardar, substituis a regra nesta coleção
+                {existing.ambiguous ? " e confirmas o par linguístico" : ""}.
+              </p>
+            )}
+            {rule !== "preserve" && rule !== "forbidden" && (
+              <label>
+                Alternativas separadas por vírgulas
+                <input
+                  name="alternatives"
+                  key={existing?.id}
+                  defaultValue={existing?.alternatives?.join(", ")}
+                />
+              </label>
+            )}
+          </>
+        ) : (
+          <label>
+            <input
+              type="checkbox"
+              checked={validate}
+              disabled={busy}
+              onChange={(e) => setValidate(e.target.checked)}
+            />{" "}
+            Validar para reutilização na tradução e revisão
+          </label>
+        )}
         {error && <Notice error>{error}</Notice>}
         <div className="actions">
           <button type="button" className="button" disabled={busy} onClick={close}>
@@ -166,7 +265,15 @@ export function MemoryExcerpt({
           </button>
           <button className="button primary" disabled={!valid || busy}>
             <Icon name="memory" />
-            {busy ? "A guardar…" : whole ? "Guardar segmento inteiro" : "Guardar excerto"}
+            {busy
+              ? "A guardar…"
+              : asTerm
+                ? existing
+                  ? "Atualizar termo"
+                  : "Criar termo"
+                : whole
+                  ? "Guardar segmento inteiro"
+                  : "Guardar excerto"}
           </button>
         </div>
       </form>
@@ -174,7 +281,14 @@ export function MemoryExcerpt({
   );
 }
 
-type Match = { id: string; name: string; source: string; target: string; exact: boolean };
+type Match = {
+  id: string;
+  name: string;
+  source: string;
+  target: string;
+  exact: boolean;
+  validated?: boolean;
+};
 export function SegmentMemory({ path, apply }: { path: string; apply?: (text: string) => void }) {
   const [matches, setMatches] = useState<Match[] | null>(null),
     [error, setError] = useState(""),
@@ -215,7 +329,8 @@ export function SegmentMemory({ path, apply }: { path: string; apply?: (text: st
       {matches?.map((m) => (
         <div className="reference-entry" key={m.id}>
           <small>
-            {m.name} · {m.exact ? "Segmento completo" : "Excerto"}
+            {m.name} · {m.exact ? "Segmento completo" : "Excerto"} ·{" "}
+            {m.validated ? "Validado" : "Só para consulta"}
           </small>
           <span>{m.source}</span>
           <strong>{m.target}</strong>
