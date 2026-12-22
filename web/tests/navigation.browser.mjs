@@ -92,7 +92,7 @@ async function fixture(browser, owner = true, contextOptions = {}) {
       const file = assets.get(path);
       if (file) return route.fulfill(file);
       if (path === "/favicon.ico") return route.fulfill({ status: 204 });
-      if (path === "/api/trash") return route.fulfill({ json: [] });
+      if (path === "/api/trash") return route.fulfill({ json: { items: [], snapshot: "empty" } });
       if (path === "/api/me")
         return route.fulfill({
           json: {
@@ -997,15 +997,18 @@ test("navigation remains usable across workspace, document and administration sc
           created: 1795824000,
         }));
         let calls = 0;
+        await page.route("**/api/trash?snapshot=1", (route) =>
+          route.fulfill({
+            json: { items: calls ? [] : rows, snapshot: calls ? "empty" : "v1" },
+            headers: { ETag: 'W/"v1"' },
+          }),
+        );
         await page.route("**/api/trash", (route) => {
-          if (route.request().method() === "DELETE") {
-            assert.deepEqual(route.request().postDataJSON(), { snapshot: '"v1"' });
-            calls++;
-            return route.fulfill({ status: 204 });
-          }
-          return route.fulfill({ json: calls ? [] : rows, headers: { ETag: '"v1"' } });
+          assert.equal(route.request().method(), "DELETE");
+          assert.deepEqual(route.request().postDataJSON(), { snapshot: "v1" });
+          calls++;
+          return route.fulfill({ status: 204 });
         });
-        await page.setViewportSize({ width: 390, height: 844 });
         await page.goto(origin + "/?page=trash");
         await page.getByLabel("Pesquisar no Lixo").fill("Livro 249");
         const open = page.locator(".page-head").getByRole("button", { name: "Apagar tudo" });
@@ -1025,6 +1028,54 @@ test("navigation remains usable across workspace, document and administration sc
       }
     },
   );
+  await t.test(
+    "desktop bulk delete without ETag requires fresh confirmation after a change",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const rows = ["Primeiro", "Mais recente"].map((name) => ({
+          kind: "document",
+          id: name,
+          name,
+          created: 1795824000,
+        }));
+        const sent = [];
+        await page.route("**/api/trash?snapshot=1", (route) =>
+          route.fulfill({
+            json: {
+              items: sent.length === 2 ? [] : rows.slice(0, sent.length + 1),
+              snapshot: "v" + sent.length,
+            },
+          }),
+        );
+        await page.route("**/api/trash", (route) => {
+          sent.push(route.request().postDataJSON().snapshot);
+          if (sent.length === 1)
+            return route.fulfill({ status: 409, json: { error: "O conteúdo do Lixo mudou." } });
+          return route.fulfill({ status: 204 });
+        });
+        await page.goto(origin + "/?page=trash");
+        const open = page.locator(".page-head").getByRole("button", { name: "Apagar tudo" });
+        const dialog = page.getByRole("dialog");
+        const confirm = dialog.getByRole("button", { name: "Apagar tudo" });
+        await open.click();
+        await dialog.getByText(/1 item/).waitFor();
+        await confirm.click();
+        await page.getByText("O conteúdo do Lixo mudou.").waitFor();
+        await page.getByText("Mais recente").waitFor();
+        assert.equal(await dialog.count(), 0);
+        assert.deepEqual(sent, ["v0"]);
+        await open.click();
+        await dialog.getByText(/2 itens/).waitFor();
+        await confirm.click();
+        await page.getByText("O Lixo está vazio.").waitFor();
+        assert.deepEqual(sent, ["v0", "v1"]);
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
   await t.test("delete, restore and permanently delete from the mobile workspace", async () => {
     const { context, page, unexpected } = await fixture(browser);
     try {
@@ -1034,8 +1085,8 @@ test("navigation remains usable across workspace, document and administration sc
       await page.route("**/api/projects/atlas/documents", (route) =>
         route.fulfill({ json: state === "active" ? [original] : [] }),
       );
-      await page.route("**/api/trash", (route) =>
-        route.fulfill({ json: state === "trash" ? [item] : [] }),
+      await page.route("**/api/trash?snapshot=1", (route) =>
+        route.fulfill({ json: { items: state === "trash" ? [item] : [], snapshot: state } }),
       );
       await page.route("**/api/trash/document/manual", (route) => {
         const m = route.request().method();

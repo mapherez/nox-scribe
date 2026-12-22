@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -68,7 +69,7 @@ func trashSnapshot(tx *sql.Tx, p principal) ([]trashItem, string, error) {
 		return nil, "", err
 	}
 	raw, err := json.Marshal(items)
-	return items, `"` + tokenHash(version+"|"+string(raw)) + `"`, err
+	return items, tokenHash(version + "|" + string(raw)), err
 }
 
 func (s *server) listTrash(w http.ResponseWriter, r *http.Request, p principal) {
@@ -84,7 +85,17 @@ func (s *server) listTrash(w http.ResponseWriter, r *http.Request, p principal) 
 		return
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("ETag", snapshot)
+	// Keep the confirmation in the response body. Proxies may rewrite or
+	// remove ETags when compressing the list.
+	if r.URL.Query().Get("snapshot") == "1" {
+		writeJSON(w, 200, struct {
+			Items    []trashItem `json:"items"`
+			Snapshot string      `json:"snapshot"`
+		}{items, snapshot})
+		return
+	}
+	// Older tabs expect an array and send back the quoted ETag.
+	w.Header().Set("ETag", `"`+snapshot+`"`)
 	writeJSON(w, 200, items)
 }
 
@@ -107,7 +118,8 @@ func (s *server) emptyTrash(w http.ResponseWriter, r *http.Request, p principal)
 		dbError(w, err)
 		return
 	}
-	if len(items) == 0 || input.Snapshot != snapshot {
+	legacy := strings.TrimPrefix(input.Snapshot, "W/") == `"`+snapshot+`"`
+	if len(items) == 0 || (input.Snapshot != snapshot && !legacy) {
 		writeError(w, 409, "O conteúdo do Lixo mudou. Confere a lista atualizada antes de voltar a apagar.")
 		return
 	}

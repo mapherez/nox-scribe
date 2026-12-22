@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import { request, readIfChanged } from "./api";
+import { request } from "./api";
 import { Icon, Modal, Notice, Search } from "./ui";
 import { timeLabel } from "./workspace";
 
@@ -25,6 +25,7 @@ type Item = {
   uses?: number;
   terms?: number;
 };
+type TrashList = { items: Item[]; snapshot: string };
 const endpoint = (item: Item) => "/api/trash/" + item.kind + "/" + encodeURIComponent(item.id);
 export const TrashFeedback = createContext<(message: string) => void>(() => {});
 
@@ -186,10 +187,11 @@ export function DeleteItem({
 }
 
 export function Trash({ refresh }: { refresh: () => Promise<void> }) {
-  const [snapshot, setSnapshot] = useState("");
+  const [list, setList] = useState<TrashList | null>(null);
+  const items = list?.items,
+    snapshot = list?.snapshot;
   const [confirmAll, setConfirmAll] = useState(false);
-  const [items, setItems] = useState<Item[] | null>(null),
-    [error, setError] = useState(""),
+  const [error, setError] = useState(""),
     [revision, setRevision] = useState(0),
     [chosen, setChosen] = useState<Item | null>(null),
     [busy, setBusy] = useState(""),
@@ -197,12 +199,9 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
   const feedback = useContext(TrashFeedback);
   useEffect(() => {
     let live = true;
-    readIfChanged<Item[]>("/api/trash", "")
+    request<TrashList>("/api/trash?snapshot=1")
       .then((v) => {
-        if (live && v) {
-          setItems(v.value);
-          setSnapshot(v.etag);
-        }
+        if (live) setList(v);
       })
       .catch((e) => {
         if (live) setError(e.message);
@@ -212,7 +211,7 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
     };
   }, [revision]);
   const update = () => {
-    setSnapshot("");
+    setList((current) => current && { ...current, snapshot: "" });
     setRevision((v) => v + 1);
     void refresh().catch((e) => setError(e.message));
   };
@@ -225,7 +224,7 @@ export function Trash({ refresh }: { refresh: () => Promise<void> }) {
         snapshot,
       });
       feedback(result?.message || "Lixo esvaziado.");
-      setItems([]);
+      setList({ items: [], snapshot: "" });
     } catch (e) {
       setError((e as Error).message);
     } finally {

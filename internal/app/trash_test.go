@@ -206,6 +206,19 @@ func TestEmptyTrashSnapshotAndPermissions(t *testing.T) {
 	snapshot := func(p principal, n int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
+		s.listTrash(w, httptest.NewRequest("GET", "/api/trash?snapshot=1", nil), p)
+		var list struct {
+			Items    []trashItem `json:"items"`
+			Snapshot string      `json:"snapshot"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil || list.Items == nil || len(list.Items) != n || list.Snapshot == "" {
+			t.Fatalf("expected %d items with snapshot, got %d (%d)", n, len(list.Items), w.Code)
+		}
+		return list.Snapshot
+	}
+	legacyETag := func(p principal, n int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
 		s.listTrash(w, httptest.NewRequest("GET", "/api/trash", nil), p)
 		var entries []trashItem
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &entries) != nil || len(entries) != n || w.Header().Get("ETag") == "" {
@@ -225,8 +238,15 @@ func TestEmptyTrashSnapshotAndPermissions(t *testing.T) {
 	empty(editor, "", 400)
 	empty(editor, snapshot(owner, 301), 409)
 	stale := snapshot(editor, 300)
+	legacy := legacyETag(editor, 300)
+	// A new item after confirmation must never be purged by the old request.
+	exec("INSERT INTO trash SELECT 'document',id,name,project_id,'',2 FROM documents WHERE id='live'; INSERT INTO trash_contents VALUES('document','live','document','live')")
+	empty(editor, stale, 409)
+	snapshot(editor, 301)
+	exec("DELETE FROM trash WHERE id='live'")
 	exec(bumpTrashVersion)
 	empty(editor, stale, 409)
+	empty(editor, "W/"+legacy, 409)
 	token := snapshot(editor, 300)
 	exec("CREATE TRIGGER reject_batch BEFORE DELETE ON documents WHEN OLD.id='d50' BEGIN SELECT RAISE(ABORT,'rollback'); END")
 	empty(editor, token, 500)
@@ -240,7 +260,8 @@ func TestEmptyTrashSnapshotAndPermissions(t *testing.T) {
 	if _, err = os.Stat(file); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	empty(owner, snapshot(owner, 1), 204)
+	// A proxy may weaken the ETag when compressing an unchanged response.
+	empty(owner, "W/"+legacyETag(owner, 1), 204)
 	snapshot(owner, 0)
 	var id string
 	if err = db.QueryRow("SELECT group_concat(id) FROM documents").Scan(&id); err != nil || id != "live" {
