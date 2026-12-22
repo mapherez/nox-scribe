@@ -76,7 +76,7 @@ async function fixture(browser, owner = true, contextOptions = {}) {
   });
   const unexpected = [];
   let settings = {
-    base_url: "http://host.docker.internal:8000/v1",
+    base_url: "",
     has_api_key: false,
     model: "",
     review_model: "",
@@ -491,6 +491,32 @@ test("navigation remains usable across workspace, document and administration sc
         assert.equal(await model.count(), 0);
         assert.equal(await key.inputValue(), "");
         assert(await page.getByRole("button", { name: "Carregar modelos" }).isDisabled());
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+  await t.test(
+    "desktop fresh settings have no endpoint, sample address or model discovery",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        const discovery = [];
+        page.on("request", (r) => {
+          if (r.url().includes("/api/models")) discovery.push(r.url());
+        });
+        await page.goto(origin + "/?page=settings");
+        const address = page.getByLabel("URL base da API");
+        assert.equal(await address.inputValue(), "");
+        assert.equal(await address.getAttribute("placeholder"), null);
+        assert.equal(await page.getByLabel("Chave de API").inputValue(), "");
+        assert.doesNotMatch(await page.locator("main").innerText(), /https?:\/\//i);
+        assert.equal(await page.getByRole("combobox", { name: "Modelo de tradução" }).count(), 0);
+        assert(await page.getByRole("button", { name: "Carregar modelos" }).isDisabled());
+        await page.getByLabel("Chave de API").fill("synthetic");
+        assert(await page.getByRole("button", { name: "Carregar modelos" }).isDisabled());
+        assert.deepEqual(discovery, []);
         assert.deepEqual(unexpected, []);
       } finally {
         await context.close();

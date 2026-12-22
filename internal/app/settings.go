@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -64,20 +63,14 @@ func modelBaseURL(raw string) string {
 
 func (s *server) modelSettings() (modelSettings, error) {
 	var c modelSettings
-	base, key := os.Getenv("OMLX_BASE_URL"), os.Getenv("OMLX_API_KEY")
-	// Older Compose installations could specify only a key.
-	if base == "" && key != "" {
-		base = "http://host.docker.internal:8000/v1"
-	}
 	// One SQLite snapshot keeps the secret, destination and model choices together.
 	err := s.db.QueryRow(`SELECT
- COALESCE((SELECT value FROM config WHERE key='omlx_base_url'),?),
- COALESCE((SELECT value FROM config WHERE key='omlx_api_key'),?),
+ COALESCE((SELECT value FROM config WHERE key='omlx_base_url'),''),
+ COALESCE((SELECT value FROM config WHERE key='omlx_api_key'),''),
  COALESCE((SELECT value FROM config WHERE key='default_model'),''),
  COALESCE((SELECT value FROM config WHERE key='review_model'),''),
  COALESCE((SELECT value FROM config WHERE key='thinking'),'default'),
- COALESCE((SELECT value FROM config WHERE key='review_thinking'),'default')`,
-		base, key).Scan(&c.BaseURL, &c.key, &c.Model, &c.Review, &c.Thinking, &c.ReviewThinking)
+ COALESCE((SELECT value FROM config WHERE key='review_thinking'),'default')`).Scan(&c.BaseURL, &c.key, &c.Model, &c.Review, &c.Thinking, &c.ReviewThinking)
 	c.BaseURL = modelBaseURL(c.BaseURL)
 	c.HasKey = c.key != "" && c.BaseURL != ""
 	return c, err
@@ -97,8 +90,8 @@ func (s *server) configureJob(w http.ResponseWriter, review bool, opts *jobOptio
 		dbError(w, err)
 		return ""
 	}
-	if c.Model == "" {
-		writeError(w, 400, "Escolhe um modelo nas Definições da aplicação antes de iniciar a tradução ou revisão.")
+	if !c.HasKey || c.Model == "" {
+		writeError(w, 400, "Configura o URL, a chave de API e o modelo nas Definições antes de iniciar a tradução ou revisão.")
 		return ""
 	}
 	model, thinking := c.selection(review)

@@ -37,7 +37,7 @@ func TestDecideSeparateIssues(t *testing.T) {
 
 func TestPipelineSelection(t *testing.T) {
 	s := deliveryServer(t)
-	if _, err := s.db.Exec(`INSERT INTO config VALUES('default_model','selected'); UPDATE documents SET blocks='[{"id":"a","source":"One","target":"Um","status":"approved"},{"id":"b","source":"Two","target":"","status":"pending"},{"id":"c","source":"Three","target":"Três","status":"edited"}]' WHERE id='d'`); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO config VALUES('omlx_base_url','https://fixture.invalid/v1'),('omlx_api_key','fixture'),('default_model','selected'); UPDATE documents SET blocks='[{"id":"a","source":"One","target":"Um","status":"approved"},{"id":"b","source":"Two","target":"","status":"pending"},{"id":"c","source":"Three","target":"Três","status":"edited"}]' WHERE id='d'`); err != nil {
 		t.Fatal(err)
 	}
 	post := func(raw string, code int) {

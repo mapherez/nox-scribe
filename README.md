@@ -17,13 +17,13 @@ Webapp local para tradução e revisão bilingue com um servidor de modelos no p
 
 ### Configuração do servidor do LLM
 
-1. Como proprietário, abra **Definições → Servidor do LLM**. Indique o URL base e a chave de API. Pode usar um IP de rede como `http://192.168.1.50:8000/v1`, um endereço DNS como `https://llm.example.com/equipa/v1` ou o nome de um serviço Docker. Para um servidor no próprio Mac com Docker Desktop, pode usar `http://host.docker.internal:8000/v1`. O Scribe acrescenta `/v1` se indicar apenas a origem. Quando indicar um caminho, o Scribe usa-o como base para `/models` e `/chat/completions`.
+1. Como proprietário, abra **Definições → Servidor do LLM**. Na primeira utilização, o URL e a chave de API estão vazios. Indique o URL base HTTP ou HTTPS do servidor e a respetiva chave. Pode usar um nome DNS, um IP ou o nome de um serviço Docker. O Scribe acrescenta `/v1` se indicar apenas a origem. Quando indicar um caminho, o Scribe usa-o como base para `/models` e `/chat/completions`.
 2. Clique em **Carregar modelos**. Escolha um modelo de tradução da lista. Para a revisão, mantenha **Usar o mesmo da tradução** ou escolha outro modelo da lista. Pode definir o raciocínio separadamente para cada fase.
 3. Use **Testar ligação** para fazer um pedido sem documentos. Clique em **Guardar configuração** para aplicar as escolhas a todos os projetos. A aplicação volta a validar a lista ao guardar. Para mudar o endereço, introduza a chave do novo servidor.
 
 O servidor configurado recebe o texto e o contexto das tarefas. Escolha um servidor de confiança e prefira HTTPS. Indique o endereço direto da API. O Scribe recusa redirecionamentos e não reutiliza a chave guardada ao mudar de servidor ou de caminho.
 
-A escolha global já guardada é preservada. Os modelos de projetos, tarefas antigas e variáveis de ambiente deixam de participar na seleção. Nas instalações existentes, `OMLX_BASE_URL` e `OMLX_API_KEY` fornecem a ligação inicial até guardar as definições. Depois disso, a API e o worker leem a configuração da mesma base SQLite local. A chave fica nessa base e nunca é devolvida ao navegador. Proteja o volume e as cópias de segurança.
+A escolha global já guardada nas Definições é preservada. A API e o worker leem a ligação da mesma base SQLite local. Se configurou a ligação apenas por `OMLX_BASE_URL` e `OMLX_API_KEY`, guarde-a nas Definições antes de retomar as tarefas. Estas variáveis deixaram de ser utilizadas. A chave fica nessa base e nunca é devolvida ao navegador. Proteja o volume e as cópias de segurança.
 
 Cada fase usa a mesma ligação e modelo do primeiro ao último segmento. Tarefas em fila, retomadas e revisões automáticas leem a escolha global ao iniciar. Se o modelo desaparecer da lista ou se o servidor identificar outro modelo na resposta, a tarefa para. Confira as definições e use **Retomar tarefa** para continuar a partir do último segmento gravado.
 

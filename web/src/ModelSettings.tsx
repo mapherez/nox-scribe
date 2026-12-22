@@ -95,7 +95,7 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
         if (!live) return;
         setSaved(data);
         setForm(data);
-        if (data.has_api_key) {
+        if (data.base_url && data.has_api_key && data.model) {
           setBusy(true);
           const list = await request<string[]>("/api/models", "POST", { base_url: data.base_url });
           if (live) setModels(list);
@@ -206,7 +206,8 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
                 type="url"
                 disabled={busy}
                 value={form.base_url}
-                placeholder="https://llm.exemplo.pt/v1"
+                autoComplete="off"
+                spellCheck={false}
                 onChange={(e) => {
                   setModels(null);
                   setKey("");
@@ -214,11 +215,6 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
                 }}
               />
             </label>
-            <small>
-              Usa o IP ou nome do servidor acessível a partir do Scribe. Por exemplo,
-              <code> http://192.168.1.50:8000/v1</code>. Se indicares só o servidor, o Scribe
-              acrescenta /v1. Se houver um caminho, indica a base completa da API.
-            </small>
             {url && (
               <small>
                 Os textos de tradução e revisão serão enviados para este servidor.{" "}
@@ -254,7 +250,7 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
                 {models ? "Atualizar modelos" : "Carregar modelos"}
               </button>
             </div>
-            {!models && !busy && saved?.model && (
+            {!models && !busy && saved?.has_api_key && saved.model && (
               <small>
                 Modelo em uso · {saved.model}
                 {saved.review_model && " · Revisão · " + saved.review_model}

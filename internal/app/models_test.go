@@ -11,7 +11,6 @@ import (
 
 func TestModelDiagnostics(t *testing.T) {
 	s := deliveryServer(t)
-	t.Setenv("OMLX_API_KEY", "secret-synthetic")
 	for _, scenario := range []struct {
 		list, chat            int
 		model, response, want string
@@ -40,8 +39,7 @@ func TestModelDiagnostics(t *testing.T) {
 				w.Write([]byte(scenario.response))
 			}))
 			defer server.Close()
-			t.Setenv("OMLX_BASE_URL", server.URL+"/v1")
-			w := editorialRequest(s.testModel, "", `{"model":"`+scenario.model+`"}`)
+			w := editorialRequest(s.testModel, "", `{"base_url":"`+server.URL+`","api_key":"secret-synthetic","model":"`+scenario.model+`"}`)
 			if !strings.Contains(w.Body.String(), scenario.want) || strings.Contains(w.Body.String(), "secret-synthetic") {
 				t.Fatal(w.Code, w.Body.String())
 			}
@@ -73,10 +71,27 @@ func TestModelRedirectDoesNotForwardKey(t *testing.T) {
 		http.Redirect(w, r, destination.URL+"/v1/models", http.StatusTemporaryRedirect)
 	}))
 	defer redirect.Close()
-	t.Setenv("OMLX_BASE_URL", redirect.URL)
-	t.Setenv("OMLX_API_KEY", "synthetic")
-	w := editorialRequest(s.testModel, "", `{"model":"sample"}`)
+	w := editorialRequest(s.testModel, "", `{"base_url":"`+redirect.URL+`","api_key":"synthetic","model":"sample"}`)
 	if !strings.Contains(w.Body.String(), "Redirecionamento recusado") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestServerRequiresExplicitWorkspaceSettings(t *testing.T) {
+	s := deliveryServer(t)
+	t.Setenv("OMLX_API_KEY", "legacy")
+	for _, url := range []string{"", "https://legacy.example.org/v1"} {
+		t.Setenv("OMLX_BASE_URL", url)
+		c, err := s.modelSettings()
+		if err != nil || c.BaseURL != "" || c.HasKey || c.key != "" {
+			t.Fatal("unexpected initial connection", err)
+		}
+	}
+	if _, err := s.db.Exec("INSERT INTO config VALUES('default_model','legacy')"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if s.configureJob(w, false, &jobOptions{}) != "" || w.Code != 400 {
+		t.Fatal("job must wait for explicit settings")
 	}
 }

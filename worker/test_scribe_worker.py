@@ -60,7 +60,7 @@ def frame(delta=None, finish=None):
 def setup_database(db):
     db.executescript("""
         CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        INSERT INTO config VALUES('default_model','mock');
+        INSERT INTO config VALUES('default_model','mock'),('omlx_base_url','http://127.0.0.1:8000/v1'),('omlx_api_key','test-key');
         CREATE TABLE projects(id TEXT, kind TEXT, context TEXT, tone TEXT, audience TEXT, source_lang TEXT, target_lang TEXT,address TEXT DEFAULT '',spelling TEXT DEFAULT '');
         CREATE TABLE documents(id TEXT PRIMARY KEY, project_id TEXT, name TEXT, format TEXT, mode TEXT, source_file TEXT, target_file TEXT, blocks TEXT, warnings TEXT, status TEXT);
         CREATE TABLE jobs(id TEXT PRIMARY KEY, project_id TEXT, document_id TEXT, kind TEXT, status TEXT, progress INTEGER, total INTEGER, error TEXT, model TEXT, options TEXT, created INTEGER, updated INTEGER);
@@ -124,15 +124,6 @@ class WorkerTests(unittest.TestCase):
         self.db = worker.connect()
         setup_database(self.db)
         (self.root / "files").mkdir()
-        self.enterContext(
-            patch.dict(
-                "os.environ",
-                {
-                    "OMLX_BASE_URL": "http://127.0.0.1:8000/v1",
-                    "OMLX_API_KEY": "test-key",
-                },
-            )
-        )
         self.check_model = self.enterContext(
             patch.object(omlx.LocalModel, "check_available", autospec=True)
         )
@@ -1444,7 +1435,7 @@ class WorkerTests(unittest.TestCase):
                     "UPDATE config SET value='new' WHERE key='default_model'"
                 )
                 self.db.execute(
-                    "INSERT INTO config VALUES('omlx_base_url','http://localhost:9000/v1'),('omlx_api_key','new-key')"
+                    "INSERT OR REPLACE INTO config VALUES('omlx_base_url','http://localhost:9000/v1'),('omlx_api_key','new-key')"
                 )
                 return openai_reply("Um.")
             return openai_reply("Dois.")
@@ -1916,6 +1907,24 @@ class WorkerTests(unittest.TestCase):
         translated, _ = worker.docx_blocks(output)
         self.assertEqual(translated[1]["source"], "Texto da célula")
 
+    def test_no_endpoint_from_environment_or_legacy_model(self):
+        self.db.execute(
+            "DELETE FROM config WHERE key IN ('omlx_base_url','omlx_api_key')"
+        )
+        with patch.dict(
+            "os.environ",
+            {"OMLX_BASE_URL": "https://legacy.example.org/v1", "OMLX_API_KEY": "old"},
+        ):
+            self.queue_translation("The door opened.")
+            worker.run_once(self.db)
+            status, error = self.db.execute(
+                "SELECT status,error FROM jobs WHERE id='j2'"
+            ).fetchone()
+            self.assertEqual(status, "failed")
+            self.assertIn("Configura o URL", error)
+            self.check_model.assert_not_called()
+            self.http.assert_not_called()
+
     def test_model_urls_match_api(self):
         path = (
             Path(__file__).resolve().parents[1]
@@ -1937,7 +1946,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_remote_endpoint_reaches_translation_and_review(self):
         self.db.execute(
-            "INSERT INTO config VALUES('omlx_base_url','https://llm.example.org/team/v1/'),('omlx_api_key','fixture')"
+            "INSERT OR REPLACE INTO config VALUES('omlx_base_url','https://llm.example.org/team/v1/'),('omlx_api_key','fixture')"
         )
         self.queue_translation("The door opened.")
         self.http.side_effect = [
@@ -1977,8 +1986,6 @@ class WorkerTests(unittest.TestCase):
             patch.dict(
                 "os.environ",
                 {
-                    "OMLX_BASE_URL": "http://127.0.0.1:8000/v1",
-                    "OMLX_API_KEY": "local-key",
                     "HTTP_PROXY": "http://127.0.0.1:1",
                 },
             ),
@@ -1986,6 +1993,9 @@ class WorkerTests(unittest.TestCase):
         ):
             self.db.execute(
                 "UPDATE config SET value='local-model' WHERE key='default_model'"
+            )
+            self.db.execute(
+                "UPDATE config SET value='local-key' WHERE key='omlx_api_key'"
             )
             result = worker.chat(
                 omlx.job_settings(self.db, False, {}), "translate", "Hello"

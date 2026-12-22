@@ -114,15 +114,13 @@ def job_settings(db, review, options):
             "Escolhe um modelo nas Definições da aplicação e retoma a tarefa."
         )
     reviewer = config.get("review_model", "").strip() or primary
-    initial_key = os.getenv("OMLX_API_KEY", "")
-    initial_url = os.getenv("OMLX_BASE_URL") or (
-        "http://host.docker.internal:8000/v1" if initial_key else ""
-    )
-    model = LocalModel(
-        reviewer if review else primary,
-        config.get("omlx_base_url", initial_url),
-        config.get("omlx_api_key", initial_key),
-    )
+    base_url = config.get("omlx_base_url", "").strip()
+    key = config.get("omlx_api_key", "")
+    if not base_url or not key:
+        raise ValueError(
+            "Configura o URL e a chave de API do modelo nas Definições e retoma a tarefa."
+        )
+    model = LocalModel(reviewer if review else primary, base_url, key)
     for key in ("enable_thinking", "review_thinking", "review_model"):
         options.pop(key, None)
     thinking = config.get("review_thinking" if review else "thinking")
