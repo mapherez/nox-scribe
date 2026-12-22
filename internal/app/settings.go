@@ -2,8 +2,10 @@ package app
 
 import (
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,12 +26,24 @@ type connectionInput struct {
 	Key     string `json:"api_key"`
 }
 
-func localBaseURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !inSet(u.Scheme, "http", "https") ||
-		!inSet(u.Hostname(), "host.docker.internal", "localhost", "127.0.0.1", "::1") ||
-		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		!inSet(strings.TrimRight(u.EscapedPath(), "/"), "", "/v1") || strings.HasSuffix(u.Host, ":") {
+var modelHost = regexp.MustCompile(`^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*\.?$`)
+var modelPath = regexp.MustCompile(`^(/[a-zA-Z0-9._~+-]+)*$`)
+
+// Keep in sync with model_base_url in worker/omlx.py. A bare origin uses
+// /v1. An explicit base path belongs to the provider or reverse proxy.
+func modelBaseURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || !inSet(u.Scheme, "http", "https") || u.User != nil ||
+		strings.ContainsAny(raw, "?#%") || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() {
+			return ""
+		}
+	} else if !modelHost.MatchString(host) {
 		return ""
 	}
 	if port := u.Port(); port != "" {
@@ -38,11 +52,23 @@ func localBaseURL(raw string) string {
 			return ""
 		}
 	}
-	return u.Scheme + "://" + u.Host + "/v1"
+	path := strings.TrimRight(u.Path, "/")
+	if !modelPath.MatchString(path) || strings.Contains(path+"/", "/./") || strings.Contains(path+"/", "/../") {
+		return ""
+	}
+	if path == "" {
+		path = "/v1"
+	}
+	return u.Scheme + "://" + u.Host + path
 }
 
 func (s *server) modelSettings() (modelSettings, error) {
 	var c modelSettings
+	base, key := os.Getenv("OMLX_BASE_URL"), os.Getenv("OMLX_API_KEY")
+	// Older Compose installations could specify only a key.
+	if base == "" && key != "" {
+		base = "http://host.docker.internal:8000/v1"
+	}
 	// One SQLite snapshot keeps the secret, destination and model choices together.
 	err := s.db.QueryRow(`SELECT
  COALESCE((SELECT value FROM config WHERE key='omlx_base_url'),?),
@@ -51,8 +77,8 @@ func (s *server) modelSettings() (modelSettings, error) {
  COALESCE((SELECT value FROM config WHERE key='review_model'),''),
  COALESCE((SELECT value FROM config WHERE key='thinking'),'default'),
  COALESCE((SELECT value FROM config WHERE key='review_thinking'),'default')`,
-		env("OMLX_BASE_URL", "http://host.docker.internal:8000/v1"), os.Getenv("OMLX_API_KEY")).Scan(&c.BaseURL, &c.key, &c.Model, &c.Review, &c.Thinking, &c.ReviewThinking)
-	c.BaseURL = localBaseURL(c.BaseURL)
+		base, key).Scan(&c.BaseURL, &c.key, &c.Model, &c.Review, &c.Thinking, &c.ReviewThinking)
+	c.BaseURL = modelBaseURL(c.BaseURL)
 	c.HasKey = c.key != "" && c.BaseURL != ""
 	return c, err
 }
@@ -112,14 +138,14 @@ func (s *server) connection(w http.ResponseWriter, in connectionInput) (modelSet
 		return c, false
 	}
 	if in.BaseURL != "" {
-		base := localBaseURL(in.BaseURL)
+		base := modelBaseURL(in.BaseURL)
 		if base != c.BaseURL {
 			c.key = ""
 		}
 		c.BaseURL = base
 	}
 	if c.BaseURL == "" {
-		writeError(w, 400, "Indica o URL local da API, com ou sem /v1.")
+		writeError(w, 400, "Indica o URL base HTTP ou HTTPS da API, sem credenciais, parâmetros ou fragmentos.")
 		return c, false
 	}
 	if in.Key != "" {

@@ -28,7 +28,7 @@ services:
     environment:
       NOX_SCRIBE_OWNER_EMAIL: ${NOX_SCRIBE_OWNER_EMAIL:?Set the owner Google email}
       NOX_SCRIBE_LISTEN_ADDR: :8080
-      OMLX_BASE_URL: ${OMLX_BASE_URL:-http://host.docker.internal:8000/v1}
+      OMLX_BASE_URL: ${OMLX_BASE_URL:-}
       OMLX_API_KEY: ${OMLX_API_KEY:-}
     volumes:
       - scribe-data:/data
@@ -56,7 +56,7 @@ services:
       auth-setup:
         condition: service_completed_successfully
     environment:
-      OMLX_BASE_URL: ${OMLX_BASE_URL:-http://host.docker.internal:8000/v1}
+      OMLX_BASE_URL: ${OMLX_BASE_URL:-}
       OMLX_API_KEY: ${OMLX_API_KEY:-}
     volumes:
       - scribe-data:/data

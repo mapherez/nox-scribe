@@ -1,12 +1,12 @@
 # nox-scribe
 
-Webapp local para tradução e revisão bilingue com modelos servidos pelo oMLX no Mac. Tradução e revisão são fluxos independentes. Os documentos, decisões, glossários e memórias ficam num volume Docker local.
+Webapp local para tradução e revisão bilingue com um servidor de modelos no próprio computador ou noutra máquina. Tradução e revisão são fluxos independentes. Os documentos, decisões, glossários e memórias ficam num volume Docker local.
 
 ## Requisitos
 
-- Docker Desktop com Compose no mesmo Mac que executa o [nox-auth](https://github.com/mapherez/nox-auth) e o oMLX.
+- Docker Desktop com Compose no mesmo Mac que executa o [nox-auth](https://github.com/mapherez/nox-auth).
 - nox-auth instalado e a correr, com o email do proprietário em `NOX_AUTH_ALLOWED_EMAILS`. Os volumes partilhados `nox-suite-local` e `nox-auth-admin` têm de existir.
-- oMLX a servir pelo menos um modelo de texto na API `/v1`, acessível aos contentores pelo host `host.docker.internal`. Configure uma chave de API no oMLX. **Não exponha a porta do oMLX no Twingate nem num tunnel público.**
+- Servidor de modelos com chave de API e rotas compatíveis com o oMLX para listar modelos e gerar texto. Os contentores da API e do worker precisam de conseguir chegar ao servidor.
 
 ## Instalação
 
@@ -15,11 +15,13 @@ Webapp local para tradução e revisão bilingue com modelos servidos pelo oMLX 
 3. Se o acesso for pelo Twingate, configure `NOX_SCRIBE_BIND_ADDRESS` com o IP local do Mac acessível ao Twingate e publique apenas essa combinação IP/porta como recurso privado. Para uso apenas no próprio Mac, use `127.0.0.1` e `http://127.0.0.1:8097` como origem.
 4. Execute `docker compose up -d --build` e abra `NOX_SCRIBE_PUBLIC_URL`. O serviço pontual `auth-setup` regista a callback privada no nox-auth; a sua saída com código 0 é normal.
 
-### Configuração do LLM local
+### Configuração do servidor do LLM
 
-1. Como proprietário, abra **Definições → LLM local**. Indique o URL da API e a chave do servidor. No Docker Desktop, use o endereço do Mac visto pelos contentores, por exemplo `http://host.docker.internal:8000/v1`. Ajuste a porta conforme o servidor. O Scribe acrescenta `/v1` se indicar apenas a origem.
+1. Como proprietário, abra **Definições → Servidor do LLM**. Indique o URL base e a chave de API. Pode usar um IP de rede como `http://192.168.1.50:8000/v1`, um endereço DNS como `https://llm.example.com/equipa/v1` ou o nome de um serviço Docker. Para um servidor no próprio Mac com Docker Desktop, pode usar `http://host.docker.internal:8000/v1`. O Scribe acrescenta `/v1` se indicar apenas a origem. Quando indicar um caminho, o Scribe usa-o como base para `/models` e `/chat/completions`.
 2. Clique em **Carregar modelos**. Escolha um modelo de tradução da lista. Para a revisão, mantenha **Usar o mesmo da tradução** ou escolha outro modelo da lista. Pode definir o raciocínio separadamente para cada fase.
 3. Use **Testar ligação** para fazer um pedido sem documentos. Clique em **Guardar configuração** para aplicar as escolhas a todos os projetos. A aplicação volta a validar a lista ao guardar. Para mudar o endereço, introduza a chave do novo servidor.
+
+O servidor configurado recebe o texto e o contexto das tarefas. Escolha um servidor de confiança e prefira HTTPS. Indique o endereço direto da API. O Scribe recusa redirecionamentos e não reutiliza a chave guardada ao mudar de servidor ou de caminho.
 
 A escolha global já guardada é preservada. Os modelos de projetos, tarefas antigas e variáveis de ambiente deixam de participar na seleção. Nas instalações existentes, `OMLX_BASE_URL` e `OMLX_API_KEY` fornecem a ligação inicial até guardar as definições. Depois disso, a API e o worker leem a configuração da mesma base SQLite local. A chave fica nessa base e nunca é devolvida ao navegador. Proteja o volume e as cópias de segurança.
 
@@ -54,13 +56,13 @@ A autorização atual do NoX Login abrange a suite. Para permitir que um proprie
 
 Para anular trabalho automático, use **Anular tradução ou revisão…** junto aos controlos da tarefa. Escolha a execução pela secção e data. Antes de confirmar, o editor mostra quantos segmentos vão ser repostos, quantos voltam a ficar por traduzir e quais têm alterações posteriores a preservar. Também pode repor os segmentos concluídos de uma tarefa interrompida. Para tarefas de versões anteriores, a disponibilidade depende do histórico guardado.
 
-No telemóvel e no tablet, o botão **☰** abre a navegação pela esquerda. No desktop, a barra lateral está visível por defeito e pode ser recolhida. **Tradução**, **Revisão**, **Colaboradores** e **Definições** mantêm a mesma posição em todos os ecrãs. **Definições** reúne a sessão, o tamanho do texto e, para o proprietário, a ligação ao LLM local e os modelos de tradução e revisão.
+No telemóvel e no tablet, o botão **☰** abre a navegação pela esquerda. No desktop, a barra lateral está visível por defeito e pode ser recolhida. **Tradução**, **Revisão**, **Colaboradores** e **Definições** mantêm a mesma posição em todos os ecrãs. **Definições** reúne a sessão, o tamanho do texto e, para o proprietário, a ligação ao servidor do LLM e os modelos de tradução e revisão.
 
 Durante uma tarefa, o editor mostra a secção, o segmento em curso e quantos segmentos ficaram concluídos. A estimativa de tempo restante usa a duração dos segmentos já processados e aparece a partir do segundo. Quando o oMLX transmite a tradução em streaming, o editor mostra um excerto provisório. Cada tradução ou proposta de revisão fica disponível para edição depois de o segmento terminar. Pode sair do editor e regressar à tarefa em curso.
 
-Em **Definições**, o proprietário pode usar **Testar ligação**. A aplicação consulta a lista local e envia um pedido sintético de geração. O diagnóstico distingue disponibilidade da API, ligação ao servidor, autenticação, presença do modelo e geração. A temperatura pedida é 0,2. A aplicação assinala os parâmetros cujo efeito o servidor não confirmou.
+Em **Definições**, o proprietário pode usar **Testar ligação**. A aplicação consulta a lista de modelos do servidor e envia um pedido sintético de geração. O diagnóstico distingue disponibilidade da API, ligação ao servidor, autenticação, presença do modelo e geração. A temperatura pedida é 0,2. A aplicação assinala os parâmetros cujo efeito o servidor não confirmou.
 
-Em **Definições → LLM local**, escolha **Raciocínio na tradução** e **Raciocínio na revisão**. **Predefinição do modelo** usa a configuração do oMLX. **Ativado** e **Desativado** enviam `chat_template_kwargs.enable_thinking` em cada pedido de tradução ou revisão. O efeito depende do modelo e das opções fixadas no servidor. [Parâmetros do oMLX](https://github.com/jundot/omlx/blob/main/omlx/api/openai_models.py)
+Em **Definições → Servidor do LLM**, escolha **Raciocínio na tradução** e **Raciocínio na revisão**. **Predefinição do modelo** usa a configuração do oMLX. **Ativado** e **Desativado** enviam `chat_template_kwargs.enable_thinking` em cada pedido de tradução ou revisão. O efeito depende do modelo e das opções fixadas no servidor. [Parâmetros do oMLX](https://github.com/jundot/omlx/blob/main/omlx/api/openai_models.py)
 
 O tradutor recebe o texto a traduzir e, quando há espaço, até três passagens da mesma secção de cada lado. As traduções de referência de vizinhos exigem aprovação. O Scribe agrupa fragmentos contíguos separados pela formatação e verifica a correspondência da resposta antes de guardar. Os limites da seleção, as edições manuais e as aprovações são respeitados. Para refazer traduções antigas use **Voltar a traduzir rascunhos**.
 

@@ -1,8 +1,10 @@
 package app
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -44,5 +46,37 @@ func TestModelDiagnostics(t *testing.T) {
 				t.Fatal(w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestModelBaseURL(t *testing.T) {
+	raw, err := os.ReadFile("testdata/model_urls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases [][2]string
+	if err = json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range cases {
+		if got := modelBaseURL(pair[0]); got != pair[1] {
+			t.Errorf("base for %q: got %q, want %q", pair[0], got, pair[1])
+		}
+	}
+}
+
+func TestModelRedirectDoesNotForwardKey(t *testing.T) {
+	s := deliveryServer(t)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected redirected request") }))
+	defer destination.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL+"/v1/models", http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+	t.Setenv("OMLX_BASE_URL", redirect.URL)
+	t.Setenv("OMLX_API_KEY", "synthetic")
+	w := editorialRequest(s.testModel, "", `{"model":"sample"}`)
+	if !strings.Contains(w.Body.String(), "Redirecionamento recusado") {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

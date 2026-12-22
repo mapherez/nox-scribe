@@ -173,7 +173,7 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
   return (
     <section>
       <div>
-        <h2>LLM local</h2>
+        <h2>Servidor do LLM</h2>
         <p className="muted">Tradução e revisão em todos os projetos</p>
       </div>
       <div className="stack">
@@ -201,12 +201,12 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
               </div>
             )}
             <label>
-              URL da API local
+              URL base da API
               <input
                 type="url"
                 disabled={busy}
                 value={form.base_url}
-                placeholder="http://host.docker.internal:8000/v1"
+                placeholder="https://llm.exemplo.pt/v1"
                 onChange={(e) => {
                   setModels(null);
                   setKey("");
@@ -215,9 +215,17 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
               />
             </label>
             <small>
-              Em Docker, usa host.docker.internal para ligar ao servidor no Mac. O caminho /v1 é
-              opcional.
+              Usa o IP ou nome do servidor acessível a partir do Scribe. Por exemplo,
+              <code> http://192.168.1.50:8000/v1</code>. Se indicares só o servidor, o Scribe
+              acrescenta /v1. Se houver um caminho, indica a base completa da API.
             </small>
+            {url && (
+              <small>
+                Os textos de tradução e revisão serão enviados para este servidor.{" "}
+                {/^http:/i.test(url) &&
+                  "Em HTTP, a chave e os textos circulam sem cifragem. Prefere HTTPS."}
+              </small>
+            )}
             <label>
               Chave de API
               <input
@@ -252,7 +260,7 @@ export function ModelSettings({ guard }: { guard: LeaveGuard }) {
                 {saved.review_model && " · Revisão · " + saved.review_model}
               </small>
             )}
-            {busy && <small role="status">A contactar o servidor local…</small>}
+            {busy && <small role="status">A contactar o servidor do LLM…</small>}
             {models?.length === 0 && (
               <p role="alert">
                 O servidor não apresentou modelos. Carrega um modelo e atualiza a lista.

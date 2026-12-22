@@ -1916,6 +1916,51 @@ class WorkerTests(unittest.TestCase):
         translated, _ = worker.docx_blocks(output)
         self.assertEqual(translated[1]["source"], "Texto da célula")
 
+    def test_model_urls_match_api(self):
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "internal/app/testdata/model_urls.json"
+        )
+        for raw, expected in json.loads(path.read_text()):
+            with self.subTest(raw=raw):
+                model = omlx.LocalModel("model", raw, "synthetic")
+                if not expected:
+                    with self.assertRaisesRegex(ValueError, "URL"):
+                        model.request("models")
+                    continue
+                for route in ("models", "chat/completions"):
+                    req = model.request(route)
+                    self.assertEqual(req.full_url, expected + "/" + route)
+                    self.assertEqual(
+                        req.get_header("Authorization"), "Bearer synthetic"
+                    )
+
+    def test_remote_endpoint_reaches_translation_and_review(self):
+        self.db.execute(
+            "INSERT INTO config VALUES('omlx_base_url','https://llm.example.org/team/v1/'),('omlx_api_key','fixture')"
+        )
+        self.queue_translation("The door opened.")
+        self.http.side_effect = [
+            openai_reply("A porta abriu-se."),
+            openai_reply('{"result":"no_issues"}'),
+        ]
+        worker.run_once(self.db)
+        self.db.execute(
+            "INSERT INTO jobs VALUES('review','p','d','review','queued',0,0,'','mock','{}',3,3)"
+        )
+        worker.run_once(self.db)
+        self.assertEqual(self.http.call_count, 2)
+        for args in self.http.call_args_list:
+            req = args.args[0]
+            self.assertEqual(
+                req.full_url, "https://llm.example.org/team/v1/chat/completions"
+            )
+            self.assertEqual(req.get_header("Authorization"), "Bearer fixture")
+        self.assertEqual(
+            self.db.execute("SELECT status FROM jobs WHERE id='review'").fetchone()[0],
+            "done",
+        )
+
     def test_local_chat_request(self):
         seen = {}
 

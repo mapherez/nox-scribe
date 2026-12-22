@@ -190,7 +190,10 @@ func TestWorkspaceModelPrecedenceAndPermissions(t *testing.T) {
 	call(s.setWorkspaceSettings, true, strings.Replace(payload, "workspace-model", "missing", 1), 400)
 	call(s.listModels, true, `{"base_url":"http://127.0.0.1:1"}`, 400)
 	call(s.listModels, true, `{"base_url":"`+mock.URL+`/v1/"}`, 200)
-	for _, base := range []string{"http://example.org/v1", "http://127.0.0.1@outside.invalid", "http://localhost:9000/v1?key=test", "http://localhost:70000", "http://localhost/admin"} {
+	// Even a valid server or a different API path requires its own key.
+	call(s.listModels, true, `{"base_url":"https://llm.example.org/v1"}`, 400)
+	call(s.listModels, true, `{"base_url":"`+mock.URL+`/other/v1"}`, 400)
+	for _, base := range []string{"http://127.0.0.1@outside.invalid", "http://localhost:9000/v1?key=test", "http://localhost:70000", "http://localhost/../admin"} {
 		call(s.listModels, true, `{"base_url":"`+base+`","api_key":"x"}`, 400)
 	}
 	if got := call(s.getWorkspaceSettings, true, "", 200); !strings.Contains(got, `"has_api_key":true`) || !strings.Contains(got, `"model":"workspace-model"`) {

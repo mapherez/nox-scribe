@@ -19,7 +19,7 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 	const translated = "Olá, {name}!"
 	var unavailable atomic.Bool
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "Bearer fixture-key" {
+		if r.URL.Path == "/team/v1/models" && r.Header.Get("Authorization") == "Bearer fixture-key" {
 			if unavailable.Load() {
 				w.Write([]byte(`{"data":[{"id":"unwanted"}]}`))
 				return
@@ -31,7 +31,7 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 			Model    string
 			Messages []struct{ Role, Content string }
 		}
-		if unavailable.Load() || r.Method != "POST" || r.URL.Path != "/v1/chat/completions" ||
+		if unavailable.Load() || r.Method != "POST" || r.URL.Path != "/team/v1/chat/completions" ||
 			r.Header.Get("Authorization") != "Bearer fixture-key" ||
 			json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Model != "fixture-model" ||
 			len(payload.Messages) != 2 || !strings.Contains(payload.Messages[1].Content, "Hello, {name}!") {
@@ -99,7 +99,7 @@ func TestTranslationFromUploadToExport(t *testing.T) {
 	t.Setenv("NOX_SCRIBE_DATA_DIR", dir)
 	t.Setenv("OMLX_BASE_URL", "http://127.0.0.1:1/v1")
 	t.Setenv("OMLX_API_KEY", "wrong")
-	call(s.setWorkspaceSettings, httptest.NewRequest("PATCH", "/api/settings", strings.NewReader(`{"base_url":"`+fixture.URL+`","api_key":"fixture-key","model":"fixture-model"}`)), 204)
+	call(s.setWorkspaceSettings, httptest.NewRequest("PATCH", "/api/settings", strings.NewReader(`{"base_url":"`+fixture.URL+`/team/v1/","api_key":"fixture-key","model":"fixture-model"}`)), 204)
 	runWorker := func() { runWorkerOnce(t) }
 	runWorker()
 	approve := documentRequest("PATCH", "/blocks/b0", `{"action":"approve","target":""}`)

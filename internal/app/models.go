@@ -32,7 +32,7 @@ func (d *modelDiagnostic) call(r *http.Request, path string, payload any, result
 	}
 	req, err := http.NewRequestWithContext(r.Context(), method, base+path, body)
 	if err != nil {
-		return errors.New("Endereço do oMLX inválido.")
+		return errors.New("Endereço do servidor do LLM inválido.")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {
@@ -41,14 +41,14 @@ func (d *modelDiagnostic) call(r *http.Request, path string, payload any, result
 	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
-		return errors.New("Sem resposta do oMLX. Confirma se está ligado e verifica a porta.")
+		return errors.New("Sem resposta do servidor do LLM. Confirma se está ligado e verifica a porta.")
 	}
 	defer res.Body.Close()
 	d.Reachable = true
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode == 401 || res.StatusCode == 403 {
 		d.Authenticated = false
-		return errors.New("O oMLX recusou a chave. Confere a chave de API nas Definições.")
+		return errors.New("O servidor do LLM recusou a chave. Confere a chave de API nas Definições.")
 	}
 	if res.StatusCode != 200 {
 		msg := strings.ToLower(string(raw))
@@ -58,13 +58,13 @@ func (d *modelDiagnostic) call(r *http.Request, path string, payload any, result
 		case strings.Contains(msg, "context"):
 			return errors.New("Aumenta a janela de contexto ou reduz o pedido.")
 		case res.StatusCode >= 300 && res.StatusCode < 400:
-			return errors.New("Redirecionamento recusado. Confere o endereço local.")
+			return errors.New("Redirecionamento recusado. Confere o endereço direto da API.")
 		default:
-			return errors.New("Pedido recusado pelo oMLX. Confere o modelo e a configuração do servidor.")
+			return errors.New("Pedido recusado pelo servidor do LLM. Confere o modelo e a configuração do servidor.")
 		}
 	}
 	if err != nil || json.Unmarshal(raw, result) != nil {
-		return errors.New("Resposta JSON inválida do oMLX. Confere a API /v1.")
+		return errors.New("Resposta JSON inválida do servidor do LLM. Confere o URL base da API.")
 	}
 	d.Authenticated = true
 	return nil
@@ -99,7 +99,7 @@ func (s *server) listModels(w http.ResponseWriter, r *http.Request, p principal)
 	}
 	var input connectionInput
 	if r.Method == "POST" && (decode(r, &input) != nil || input.BaseURL == "") {
-		writeError(w, 400, "Indica o URL da API local.")
+		writeError(w, 400, "Indica o URL da API do LLM.")
 		return
 	}
 	c, ok := s.connection(w, input)
@@ -153,7 +153,7 @@ func (s *server) testModel(w http.ResponseWriter, r *http.Request, p principal) 
 		if err = d.call(r, "/chat/completions", payload, &answer); err != nil {
 			d.Message = err.Error()
 		} else if answer.Model != "" && answer.Model != input.Model {
-			d.Message = "O servidor respondeu com um modelo diferente. Confere a configuração do servidor local."
+			d.Message = "O servidor respondeu com um modelo diferente. Confere a configuração do servidor do LLM."
 		} else if len(answer.Choices) == 0 || answer.Choices[0].Message.Refusal != "" || answer.Choices[0].Finish != "stop" || strings.TrimSpace(answer.Choices[0].Message.Content) == "" {
 			d.Message = "Geração recusada, interrompida ou vazia. Confere os limites do modelo."
 		} else {

@@ -137,7 +137,7 @@ async function fixture(browser, owner = true, contextOptions = {}) {
         assert(owner);
         assert.equal(method, "POST");
         const data = req.postDataJSON();
-        assert.equal(data.base_url, "http://host.docker.internal:8888/v1");
+        assert.equal(data.base_url, "https://llm.example.test/equipa/v1");
         assert.equal(data.api_key, settings.has_api_key ? undefined : "synthetic");
         return route.fulfill({ json: ["primeiro", "modelo-equipa", "revisor"] });
       }
@@ -469,6 +469,34 @@ test("navigation remains usable across workspace, document and administration sc
       await context.close();
     }
   });
+  await t.test(
+    "desktop settings save a remote API and require a new key after a server change",
+    async () => {
+      const { context, page, unexpected } = await fixture(browser);
+      try {
+        await page.goto(origin + "/?page=settings");
+        const address = page.getByLabel("URL base da API");
+        const key = page.getByLabel("Chave de API");
+        const model = page.getByRole("combobox", { name: "Modelo de tradução", exact: true });
+        await address.fill("https://llm.example.test/equipa/v1");
+        await key.fill("synthetic");
+        await page.getByRole("button", { name: "Carregar modelos" }).click();
+        await model.selectOption("modelo-equipa");
+        await page.getByRole("button", { name: "Guardar configuração" }).click();
+        await page.getByText("Configuração guardada para todos os projetos.").waitFor();
+        await page.reload();
+        assert.equal(await model.inputValue(), "modelo-equipa");
+        assert.equal(await address.inputValue(), "https://llm.example.test/equipa/v1");
+        await address.fill("http://192.168.1.50:8000");
+        assert.equal(await model.count(), 0);
+        assert.equal(await key.inputValue(), "");
+        assert(await page.getByRole("button", { name: "Carregar modelos" }).isDisabled());
+        assert.deepEqual(unexpected, []);
+      } finally {
+        await context.close();
+      }
+    },
+  );
   await t.test("external review waits for a verified one-to-one pairing", async () => {
     const { context, page, unexpected } = await fixture(browser);
     try {
@@ -610,7 +638,7 @@ test("navigation remains usable across workspace, document and administration sc
         const key = page.getByLabel("Chave de API");
         const load = page.getByRole("button", { name: "Carregar modelos" });
         const save = page.getByRole("button", { name: "Guardar configuração" });
-        await page.getByLabel("URL da API local").fill("http://host.docker.internal:8888/v1");
+        await page.getByLabel("URL base da API").fill("https://llm.example.test/equipa/v1");
         assert.equal(await model.count(), 0);
         assert(await load.isDisabled());
         await key.fill("synthetic");
@@ -638,7 +666,7 @@ test("navigation remains usable across workspace, document and administration sc
         await page.getByText(/Modelo indisponível/).waitFor();
         assert(await save.isDisabled());
         assert.equal(await model.inputValue(), "modelo-equipa");
-        await page.getByLabel("URL da API local").fill("http://localhost:9000/v1");
+        await page.getByLabel("URL base da API").fill("http://localhost:9000/v1");
         assert.equal(await model.count(), 0);
         assert(await load.isDisabled());
         page.once("dialog", (dialog) => dialog.dismiss());
@@ -1686,7 +1714,7 @@ test("navigation remains usable across workspace, document and administration sc
       await nav.getByRole("link", { name: "Definições" }).click();
       await page.getByRole("button", { name: "Sair" }).waitFor();
       assert.equal(await page.getByRole("button", { name: "Mudar de conta" }).count(), 0);
-      assert.equal(await page.getByText("LLM local", { exact: true }).count(), 0);
+      assert.equal(await page.getByText("Servidor do LLM", { exact: true }).count(), 0);
       let logouts = 0;
       await page.route("**/api/logout", (route) => {
         assert.equal(route.request().method(), "POST");

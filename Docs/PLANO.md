@@ -150,11 +150,11 @@ Substitui a proposta única por uma lista de ocorrências por versão em `review
 
 **Concluir com** A5, incluindo duas correções no mesmo segmento, uma segunda passagem sem propostas e uma edição concorrente.
 
-## E6 — Servidor local e percurso «Traduzir e rever»
+## E6 — Servidor do LLM e percurso «Traduzir e rever»
 
-### Integração local
+### Integração com o servidor do LLM
 
-- Isola a listagem e o diagnóstico em [models.go](../internal/app/models.go) e a geração, leitura incremental, cancelamento e limites em torno de `chat` no Python. Define operações pequenas com um adaptador para oMLX. Usa `OMLX_BASE_URL` e `OMLX_API_KEY` apenas para a ligação inicial. Preserva o caminho `/v1`, os destinos locais já permitidos, o bloqueio de proxies e de redirecionamentos. Mantém compatibilidade com a configuração Docker existente.
+- Isola a listagem e o diagnóstico em [models.go](../internal/app/models.go) e a geração, leitura incremental, cancelamento e limites em torno de `chat` no Python. Define operações pequenas com um adaptador para oMLX. Usa `OMLX_BASE_URL` e `OMLX_API_KEY` apenas para a ligação inicial. Aceita servidores HTTP e HTTPS por nome ou IP, na mesma máquina ou noutra. Usa `/v1` quando falta o caminho e respeita a base indicada pelo proprietário. Mantém o bloqueio de proxies de ambiente e de redirecionamentos. Ao mudar o destino, exige a chave desse servidor. Mantém compatibilidade com a configuração Docker existente.
 - Adiciona **Testar ligação** nas definições com um pedido sintético explícito. Distingue API da app disponível, servidor acessível, autenticação válida, modelo disponível e geração válida. Mostra ações concretas para chave recusada, modelo ausente, limite de contexto, falta de memória, interrupção e JSON inválido quando identificáveis. Mantém `/healthz` leve. Mostra falhas de listagem nas definições.
 - Configura a ligação, os modelos e o raciocínio exclusivamente nas definições da aplicação. Obtém os modelos pelo URL e chave de API. A revisão pode usar o mesmo modelo da tradução ou outro escolhido na lista. Mantém o modelo durante cada fase e lê as definições globais ao iniciar ou retomar. Preserva os três estados de **Thinking**, omitindo o parâmetro quando a opção é a predefinição do modelo. Usa esquema JSON e contagem de tokens do servidor só quando suportados. Mantém validação local, limites, cancelamento e respostas com e sem streaming.
 - Regista por execução modelo, versões disponíveis, parâmetros pedidos e confirmados, versões das instruções e recursos, tempos e classes de erro. Sinaliza parâmetros desconhecidos. Evita duplicar texto privado, instruções completas e respostas brutas em diagnósticos. Não adiciones telemetria externa.
